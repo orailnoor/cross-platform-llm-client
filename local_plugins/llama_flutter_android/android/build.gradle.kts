@@ -85,6 +85,12 @@ android {
         cmake {
             path = file("CMakeLists.txt")
             version = "3.22.1"
+            // Windows MAX_PATH: upstream ggml's nested vulkan-shaders-gen build
+            // dir is too long under .cxx. Set PRIVATELM_CXX_STAGING to a short
+            // path on Windows; Linux/macOS keep the default staging dir.
+            System.getenv("PRIVATELM_CXX_STAGING")?.let {
+                buildStagingDirectory = file(it)
+            }
         }
     }
 

@@ -13,6 +13,7 @@ set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} -O3 -DNDEBUG -ffast-math -fn
 # Android 15 16KB page size compliance
 set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,-z,max-page-size=16384 -Wl,--unresolved-symbols=ignore-all")
 set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -Wl,-z,max-page-size=16384 -Wl,--unresolved-symbols=ignore-all")
+set(CMAKE_MODULE_LINKER_FLAGS "${CMAKE_MODULE_LINKER_FLAGS} -Wl,-z,max-page-size=16384 -Wl,--unresolved-symbols=ignore-all")
 
 # Vulkan is enabled on Android with runtime Adreno detection and CPU fallback.
 # Adreno GPUs are blacklisted due to known GGML shader compiler crashes.

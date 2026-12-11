@@ -834,10 +834,24 @@ Java_com_write4me_llama_1flutter_1android_LlamaFlutterAndroidPlugin_nativeLoadMo
     ctx_params.n_threads_batch = n_threads;
     
     // Memory optimization: reduce memory usage by limiting batch processing
-    ctx_params.n_batch = 512;  // Process smaller batches to reduce memory spikes
+    ctx_params.n_batch = 512;  // matches nativeGenerate's 512-token prompt batches
+    ctx_params.n_ubatch = 512;
+
+    // ── Pixel 8 Pro / Tensor G3 GPU throughput ──
+    // Phone GPUs share system RAM (UMA): attention is bandwidth-bound.
+    // q8_0 KV halves KV traffic, which matters extra for Nanbeige 4.2 because
+    // its looped graph has 22 physical x 2 loops = 44 KV slots per token.
+    // Flash Attention is required for quantized KV on Vulkan.
+    // Upstream Nanbeige guide: -ngl 99 -ctk q8_0 -ctv q8_0 -t 6.
+    const bool gpu_offload = n_gpu_layers != 0 && !has_cluster;
+    if (gpu_offload) {
+        ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        ctx_params.type_k = GGML_TYPE_Q8_0;
+        ctx_params.type_v = GGML_TYPE_Q8_0;
+    }
     // Don't push CPU-resident tensor ops to the GPU in CPU-only mode, nor
     // over Wi-Fi to a worker in cluster mode.
-    ctx_params.op_offload = n_gpu_layers != 0 && !has_cluster;
+    ctx_params.op_offload = gpu_offload;
 
     // Create context (using new API)
     g_ctx = llama_init_from_model(g_model, ctx_params);

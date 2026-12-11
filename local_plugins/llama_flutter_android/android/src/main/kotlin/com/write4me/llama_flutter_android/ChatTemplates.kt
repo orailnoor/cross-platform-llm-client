@@ -48,6 +48,39 @@ class ChatMLTemplate : ChatTemplate {
 }
 
 /**
+ * Nanbeige 4.x (Nanbeige4.2-3B etc.) - ChatML with a leading <think> block.
+ * Prompt format from bartowski/Nanbeige_Nanbeige4.2-3B-GGUF:
+ *   <|im_start|>system\n{system}<|im_end|>
+ *   <|im_start|>user\n{prompt}<|im_end|>
+ *   <|im_start|>assistant\n<think>\n
+ * @see https://github.com/ggml-org/llama.cpp/pull/25994
+ */
+class NanbeigeTemplate : ChatTemplate {
+    override val name = "nanbeige"
+
+    override fun format(messages: List<TemplateChatMessage>): String {
+        val builder = StringBuilder()
+        for (message in messages) {
+            builder.append("<|im_start|>").append(message.role).append('\n')
+            val content = message.content.trim()
+            if (message.role == "assistant") {
+                // Keep multi-turn reasoning structure intact for the model.
+                if (content.contains("<think>")) {
+                    builder.append(content)
+                } else {
+                    builder.append("<think>\n</think>\n\n").append(content)
+                }
+            } else {
+                builder.append(content)
+            }
+            builder.append("<|im_end|>\n")
+        }
+        builder.append("<|im_start|>assistant\n<think>\n")
+        return builder.toString()
+    }
+}
+
+/**
  * Llama-3/3.1/3.3 format with header-based roles
  * Format:
  * <|begin_of_text|><|start_header_id|>system<|end_header_id|>
@@ -655,6 +688,11 @@ object ChatTemplateManager {
         "qwen2" to ChatMLTemplate(),
         "qwen2.5" to ChatMLTemplate(),
         "command-r" to ChatMLTemplate(),
+
+        // Nanbeige 4.x (ChatML + <think> reasoning)
+        "nanbeige" to NanbeigeTemplate(),
+        "nanbeige4" to NanbeigeTemplate(),
+        "nanbeige4.2" to NanbeigeTemplate(),
         
         // Llama family
         "llama3" to Llama3Template(),
@@ -802,6 +840,9 @@ object ChatTemplateManager {
             
             // Moonshot models (DeepSeek-V3 architecture, own chat format)
             lowerPath.contains("moonlight") || lowerPath.contains("kimi") -> builtInTemplates["moonshot"]!!
+
+            // Nanbeige (ChatML + <think>), checked before the generic Qwen/ChatML fallback
+            lowerPath.contains("nanbeige") -> builtInTemplates["nanbeige"]!!
 
             // DeepSeek variants
             lowerPath.contains("deepseek-coder") || lowerPath.contains("deepseek_coder") -> builtInTemplates["deepseek-coder"]!!

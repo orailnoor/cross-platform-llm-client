@@ -130,6 +130,7 @@ class InferenceService extends GetxService {
 
       final deviceTier = _getDeviceTier();
       final isTensorSoC = _getIsTensorSoC();
+      final isTensorG3 = _getIsTensorG3();
 
       // Phone cluster: GGUF layers spread across worker phones. This phone
       // then runs its share on the CPU.
@@ -147,6 +148,7 @@ class InferenceService extends GetxService {
         contextSize: finalContextSize,
         deviceTier: deviceTier,
         isTensorSoC: isTensorSoC,
+        isTensorG3: isTensorG3,
         liteRtPerformanceMode: liteRtMode,
         forceLiteRtCpu: forceLiteRtCpu,
         clearLiteRtCache: contextChanged,
@@ -459,12 +461,22 @@ class InferenceService extends GetxService {
     }
   }
 
+  bool _getIsTensorG3() {
+    try {
+      return Get.find<DeviceInfoService>().socFamily.value.name ==
+          'googleTensorG3';
+    } catch (_) {
+      return false;
+    }
+  }
+
   Future<platform.LoadResult> _loadModelOnEngine({
     required String modelPath,
     required String? modelRuntime,
     required int contextSize,
     required String deviceTier,
     bool isTensorSoC = false,
+    bool isTensorG3 = false,
     required String liteRtPerformanceMode,
     required bool forceLiteRtCpu,
     required bool clearLiteRtCache,
@@ -484,6 +496,7 @@ class InferenceService extends GetxService {
         contextSize: contextSize,
         deviceTier: deviceTier,
         isTensorSoC: isTensorSoC,
+        isTensorG3: isTensorG3,
         liteRtPerformanceMode: liteRtPerformanceMode,
         forceLiteRtCpu: true,
         clearLiteRtCache: true,
@@ -499,6 +512,7 @@ class InferenceService extends GetxService {
         contextSize: contextSize,
         deviceTier: deviceTier,
         isTensorSoC: isTensorSoC,
+        isTensorG3: isTensorG3,
         liteRtPerformanceMode: liteRtPerformanceMode,
         forceLiteRtCpu: forceLiteRtCpu,
         clearLiteRtCache: clearLiteRtCache,

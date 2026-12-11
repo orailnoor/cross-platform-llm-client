@@ -9,12 +9,18 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # Android 15 16KB page size compliance
 set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,-z,max-page-size=16384")
 set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -Wl,-z,max-page-size=16384")
+# ggml CPU variants and the Vulkan backend are MODULE libraries, not SHARED:
+# they need the same 16 KB page alignment or Android 15/16 rejects them.
+set(CMAKE_MODULE_LINKER_FLAGS "${CMAKE_MODULE_LINKER_FLAGS} -Wl,-z,max-page-size=16384")
 
 # ARM64 optimizations. No global -march: the CPU backend is built once per
 # Arm generation (below) and the best one for the phone is picked at runtime.
 if(ANDROID_ABI STREQUAL "arm64-v8a")
     set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -O3")
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O3")
+    # b13171 flipped GGML_LLAMAFILE's default to OFF. Keep the FP16 NEON
+    # sgemm path that Tensor G3 / Snapdragon benefit from.
+    set(GGML_LLAMAFILE ON CACHE BOOL "Enable llamafile sgemm on ARM64" FORCE)
 endif()
 
 # llama.cpp options
@@ -83,10 +89,31 @@ endif()
     # It inherits the Ninja generator but not its path, so hand it a host
     # toolchain that points at the same ninja binary and the host compilers.
     # System compilers only: the NDK's clang (also on PATH) targets Android.
-    find_program(_host_cc  NAMES clang gcc cc
+    # Windows: a host MSVC from Visual Studio is the reliable fallback.
+    # CMake's default PATH search is disabled so the NDK's Android clang is
+    # never picked for the host-side shader generator.
+    file(GLOB _vs_cl_hints
+        "$ENV{ProgramFiles}/Microsoft Visual Studio/2022/*/VC/Tools/MSVC/*/bin/Hostx64/x64/cl.exe")
+    find_program(_host_cc  NAMES clang gcc cc cl
+        HINTS ${_vs_cl_hints}
         PATHS /usr/bin /usr/local/bin NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
-    find_program(_host_cxx NAMES clang++ g++ c++
+    find_program(_host_cxx NAMES clang++ g++ c++ cl
+        HINTS ${_vs_cl_hints}
         PATHS /usr/bin /usr/local/bin NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
+    # CMake reads the toolchain file as CMake source: Windows backslashes in
+    # paths (C:\Users\...) are parsed as escape sequences. Normalize every
+    # path, and only set compilers that were actually found so CMake can
+    # auto-detect a host compiler otherwise.
+    file(TO_CMAKE_PATH "${CMAKE_MAKE_PROGRAM}" _vk_make_program)
+    set(_vk_host_compiler_lines "")
+    if(_host_cc)
+        file(TO_CMAKE_PATH "${_host_cc}" _vk_host_cc)
+        string(APPEND _vk_host_compiler_lines "set(CMAKE_C_COMPILER \"${_vk_host_cc}\")\n")
+    endif()
+    if(_host_cxx)
+        file(TO_CMAKE_PATH "${_host_cxx}" _vk_host_cxx)
+        string(APPEND _vk_host_compiler_lines "set(CMAKE_CXX_COMPILER \"${_vk_host_cxx}\")\n")
+    endif()
     set(_vk_host_tc "${CMAKE_BINARY_DIR}/vk-shaders-gen-host-toolchain.cmake")
     file(WRITE "${_vk_host_tc}"
 "set(CMAKE_BUILD_TYPE Release)
@@ -95,9 +122,7 @@ set(CMAKE_CXX_FLAGS -O2)
 set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
 set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY NEVER)
 set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE NEVER)
-set(CMAKE_C_COMPILER \"${_host_cc}\")
-set(CMAKE_CXX_COMPILER \"${_host_cxx}\")
-set(CMAKE_MAKE_PROGRAM \"${CMAKE_MAKE_PROGRAM}\" CACHE FILEPATH \"\")
+${_vk_host_compiler_lines}set(CMAKE_MAKE_PROGRAM \"${_vk_make_program}\" CACHE FILEPATH \"\")
 ")
     set(GGML_VULKAN_SHADERS_GEN_TOOLCHAIN "${_vk_host_tc}" CACHE FILEPATH "" FORCE)
 
