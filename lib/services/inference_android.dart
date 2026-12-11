@@ -62,6 +62,7 @@ class InferenceEngine {
     required int contextSize,
     required String deviceTier,
     bool isTensorSoC = false,
+    bool isTensorG3 = false,
     String liteRtPerformanceMode = 'auto_fast',
     bool forceLiteRtCpu = false,
     bool clearLiteRtCache = false,
@@ -140,13 +141,15 @@ class InferenceEngine {
     }
 
     // ── Thread Tuning ──
+    // Mobile studies (arXiv 2410.03613) find the optimum is the number of
+    // *big* cores, not total cores. Tensor G3 = 1x X3 + 4x A715 = 5 big
+    // cores; using the 3 A510 little cores adds scheduling overhead.
     int threads;
-    if (gpuLayers > 0) {
-      threads = deviceTier == 'ultra'
-          ? 4
-          : deviceTier == 'high'
-              ? 4
-              : 4;
+    if (isTensorG3) {
+      threads = 5;
+    } else if (gpuLayers > 0) {
+      // Full GPU offload: host only samples/schedules.
+      threads = deviceTier == 'ultra' ? 6 : 4;
     } else {
       threads = deviceTier == 'ultra'
           ? 6
@@ -435,6 +438,12 @@ class InferenceEngine {
       );
     }
 
+    // Nanbeige's chat template puts <think> in the prompt, so the model's
+    // reply starts with reasoning and only closes with </think>. Re-add the
+    // opening tag to the displayed stream so the thought parser can collapse
+    // the reasoning instead of showing it as the answer.
+    final needsThinkPrefix = modelName.toLowerCase().contains('nanbeige');
+
     int tokenCount = 0;
     _subscription = stream.listen(
       (token) {
@@ -451,6 +460,13 @@ class InferenceEngine {
         });
         final clean = _sanitizeGemmaGarbage(token);
         if (clean.isEmpty) return;
+        if (tokenCount == 0 &&
+            needsThinkPrefix &&
+            !buffer.toString().contains('<think>')) {
+          const thinkOpen = '<think>\n';
+          buffer.write(thinkOpen);
+          onToken?.call(thinkOpen);
+        }
         buffer.write(clean);
         tokenCount++;
         onToken?.call(clean);
@@ -918,10 +934,40 @@ class InferenceEngine {
     if (name.contains('gemma')) {
       return _buildGemma(userMessage, history, systemPrompt);
     }
+    if (name.contains('nanbeige')) {
+      return _buildNanbeige(userMessage, history, systemPrompt);
+    }
     if (name.contains('llama-3') || name.contains('llama3')) {
       return _buildLlama3(userMessage, history, systemPrompt);
     }
     return _buildChatML(userMessage, history, systemPrompt);
+  }
+
+  /// Fallback formatter for Nanbeige 4.x: ChatML with a <think> prefix.
+  /// The native plugin uses [NanbeigeTemplate]; this is used only when the
+  /// native chat formatting path is unavailable.
+  String _buildNanbeige(
+      String msg, List<Map<String, String>>? history, String sys) {
+    final buf = StringBuffer();
+    buf.write('<|im_start|>system\n$sys<|im_end|>\n');
+    if (history != null) {
+      final recent =
+          history.length > 8 ? history.sublist(history.length - 8) : history;
+      for (final m in recent) {
+        final role = m['role'] ?? 'user';
+        final content = m['content'] ?? '';
+        final trunc =
+            content.length > 300 ? '${content.substring(0, 300)}...' : content;
+        if (role == 'assistant' && !trunc.contains('<think>')) {
+          buf.write('<|im_start|>assistant\n<think>\n</think>\n\n$trunc<|im_end|>\n');
+        } else {
+          buf.write('<|im_start|>$role\n$trunc<|im_end|>\n');
+        }
+      }
+    }
+    buf.write('<|im_start|>user\n$msg<|im_end|>\n');
+    buf.write('<|im_start|>assistant\n<think>\n');
+    return buf.toString();
   }
 
   String _buildChatML(

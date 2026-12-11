@@ -65,12 +65,12 @@ _Generated on pixel 6 with 20 step_
 
 ### Local Inference (Android)
 
-The app uses `llama_flutter_android`, a custom Flutter plugin wrapping `llama.cpp` for ARM64 devices. At runtime it:
+The app uses `llama_flutter_android`, a custom Flutter plugin wrapping a vendored `llama.cpp` **b13171 (1.1.1-dev, 11 Dec 2026)** — including upstream **Nanbeige** model support (ggml-org/llama.cpp PR #25994). At runtime it:
 
 1. **Detects GPU capabilities** via Vulkan to determine offload layers.
 2. **Selects thread count** based on device tier (ultra / high / mid / low).
 3. **Loads the GGUF model** with progress streaming.
-4. **Generates tokens** via `generateChat()` with native chat-template support (ChatML, Llama-3, Gemma, Phi).
+4. **Generates tokens** via `generateChat()` with native chat-template support (ChatML, Llama-3, Gemma, Phi, Mistral, Moonshot, **Nanbeige 4.x**). Nanbeige uses ChatML with a leading `<think>` turn.
 5. **Falls back** to manual prompt construction if native templates fail.
 
 Idle detection (5s) and hard timeouts (180s) keep the UX responsive even on underpowered hardware.
@@ -102,9 +102,14 @@ The `InferenceService` exposes `supportsLocalInference` so the UI can hide local
 
 | Platform | Local Inference | Cloud APIs | Notes                           |
 | -------- | --------------- | ---------- | ------------------------------- |
-| Android  | ✅ Yes          | ✅ Yes     | CPU offload via NEON; minSdk 28 |
+| Android  | ✅ Yes          | ✅ Yes     | CPU offload via NEON + per-generation CPU variants; Vulkan GPU backend; RPC cluster; minSdk 28 |
 | iOS      | ✅ Yes          | ✅ Yes     | Metal GPU acceleration          |
 | Web      | ❌ No           | ✅ Yes     | Cloud-only (local coming soon)  |
+
+### Pixel 8 Pro notes
+
+Tensor G3 (12 GB, Mali-G715) is detected separately from older Tensor generations: Q4_K_M is no longer flagged with the legacy Pixel 6/7 warning, the Vulkan backend is enabled for full GPU offload, and the recommended Nanbeige 4.2 3B Q5_K_M (~3.08 GB) fits comfortably in memory.
+
 
 ### iOS / iPad (Installation via AltServer)
 The iOS/iPad release is distributed as a sideloadable IPA file. Due to the RAM requirements for local models, iPad is the recommended iOS target, but it can be installed on iPhones.

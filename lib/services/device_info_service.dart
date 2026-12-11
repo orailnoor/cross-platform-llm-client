@@ -86,7 +86,9 @@ class DeviceInfoService extends GetxService {
     availableRamGB.value = (info['availableRamGB'] as num).toDouble();
     isTensorSoC.value = (info['isTensorSoC'] as num? ?? 0.0) > 0.5;
     final rawIndex = (info['socFamily'] as num? ?? 8).toInt();
-    final clamped = rawIndex < 0 ? 0 : (rawIndex > 8 ? 8 : rawIndex);
+    final maxIndex = platform_info.SocFamily.values.length - 1;
+    final clamped =
+        rawIndex < 0 ? 0 : (rawIndex > maxIndex ? maxIndex : rawIndex);
     socFamily.value = platform_info.SocFamily.values[clamped];
     socHardware.value = (info['socHardware'] as String?) ?? '';
   }

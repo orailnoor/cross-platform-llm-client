@@ -19,6 +19,17 @@ ThoughtParts splitThoughtTags(String text) {
   final start = startExp.firstMatch(text);
 
   if (start == null) {
+    // Nanbeige emits reasoning first and only the closing </think> tag:
+    // the opening tag was in the prompt, not in the reply. Treat everything
+    // before that closing tag as thought so it isn't shown as the answer.
+    final orphanEnd = endExp.firstMatch(text);
+    if (orphanEnd != null && orphanEnd.start > 0) {
+      return ThoughtParts(
+        thought: text.substring(0, orphanEnd.start).trim(),
+        answer: text.substring(orphanEnd.end).trimLeft(),
+        isThinking: false,
+      );
+    }
     return ThoughtParts(thought: '', answer: text, isThinking: false);
   }
 

@@ -1,6 +1,6 @@
 name: llama_flutter_android
 description: Run GGUF models on Android with llama.cpp - MIT licensed, Android-only Flutter plugin
-version: 0.3.0
+version: 0.4.0
 homepage: https://github.com/dragneel2074/Llama-Flutter
 repository: https://github.com/dragneel2074/Llama-Flutter
 issue_tracker: https://github.com/dragneel2074/Llama-Flutter/issues

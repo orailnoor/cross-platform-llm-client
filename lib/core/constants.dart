@@ -322,6 +322,46 @@ class AppConstants {
       'template': 'llama3',
     },
     {
+      'name': 'Nanbeige 4.2 3B Instruct (Q5_K_M)',
+      'filename': 'Nanbeige_Nanbeige4.2-3B-Q5_K_M.gguf',
+      'url':
+          'https://huggingface.co/bartowski/Nanbeige_Nanbeige4.2-3B-GGUF/resolve/main/Nanbeige_Nanbeige4.2-3B-Q5_K_M.gguf',
+      'size': '3.08 GB',
+      'description':
+          'Strong 3B reasoning model (EN/ZH). Best quality pick for 12 GB phones such as the Pixel 8 Pro on llama.cpp b13171+.',
+      'template': 'nanbeige',
+    },
+    {
+      'name': 'Nanbeige 4.2 3B Instruct (Q4_K_M)',
+      'filename': 'Nanbeige_Nanbeige4.2-3B-Q4_K_M.gguf',
+      'url':
+          'https://huggingface.co/bartowski/Nanbeige_Nanbeige4.2-3B-GGUF/resolve/main/Nanbeige_Nanbeige4.2-3B-Q4_K_M.gguf',
+      'size': '2.68 GB',
+      'description':
+          'Nanbeige 4.2 3B at the popular Q4_K_M size - fast on Tensor G3 with the current Vulkan backend.',
+      'template': 'nanbeige',
+    },
+    {
+      'name': 'Nanbeige 4.3 3B (Q6_K, QAT)',
+      'filename': 'Nanbeige4.3-3B-Q6_K.gguf',
+      'url':
+          'https://huggingface.co/Nanbeige/Nanbeige4.3-3B-GGUF/resolve/main/Nanbeige4.3-3B-Q6_K.gguf',
+      'size': '3.47 GB',
+      'description':
+          'Official Nanbeige 4.3 3B, recommended Q6_K tier (QAD + RL-QAT). 512K native context; 8-16 GB devices. Best quality/speed balance on Pixel 8 Pro.',
+      'template': 'nanbeige',
+    },
+    {
+      'name': 'Nanbeige 4.3 3B (Q4_K_M, QAT)',
+      'filename': 'Nanbeige4.3-3B-Q4_K_M.gguf',
+      'url':
+          'https://huggingface.co/Nanbeige/Nanbeige4.3-3B-GGUF/resolve/main/Nanbeige4.3-3B-Q4_K_M.gguf',
+      'size': '2.60 GB',
+      'description':
+          'Official Nanbeige 4.3 3B at Q4_K_M - fastest tier, good for longer context on 8 GB+ phones.',
+      'template': 'nanbeige',
+    },
+    {
       'name': 'DreamShaper 8 LCM (SD 1.5)',
       'filename': 'DreamShaper8_LCM.safetensors',
       'url':

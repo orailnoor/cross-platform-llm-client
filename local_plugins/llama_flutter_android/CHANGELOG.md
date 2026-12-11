@@ -1,3 +1,25 @@
+## 0.4.0 (December 11, 2026)
+
+### Updated
+- Vendored llama.cpp upgraded from b11157 (0.5.0-dev) to **b13171**
+  (1.1.1-dev, published 2026-12-11). Includes upstream Nanbeige model
+  support (PR #25994), newer Vulkan/CPU kernels and GGUF fixes.
+- ARM64 builds keep GGML_LLAMAFILE's FP16 NEON GEMM enabled (upstream
+  b13171 changed the default to OFF).
+
+### Added
+- Official **Nanbeige 4.3 3B** Q6_K and Q4_K_M GGUFs in the app catalog
+  (same `nanbeige` arch/template as 4.2).
+- **Nanbeige 4.x chat template** (`nanbeige`), auto-detected from the
+  model filename. Format: ChatML with a leading `<think>\n` turn.
+
+### Performance (Android GPU)
+- GPU path now uses q8_0 K/V cache with Flash Attention enabled, and
+  `n_batch = n_ubatch = 512` to match prompt batching.
+- Tensor G3 devices use 5 host threads (big-core count).
+- See `docs/PIXEL8-PERFORMANCE.md` for research and tradeoffs.
+
+
 ## 0.3.0 (October 12, 2026)
 
 ### Added
