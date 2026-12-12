@@ -51,9 +51,12 @@ void main() {
   });
 
   group('TpsOptimizer threads / GPU policy', () {
-    test('desktop threads are capped at the measured sweet spot', () {
-      expect(profile(desktop: true, cores: 24).threads, 8);
-      expect(profile(desktop: true, cores: 6).threads, 6);
+    test('desktop threads follow the measured sweet spot', () {
+      // 8 logical cores: 6 threads best (2.78 TPS), 8 collapses (0.29 TPS).
+      expect(profile(desktop: true, cores: 8).threads, 6);
+      // 12c/24t box: 9 threads best (32.8 TPS), 24 collapses.
+      expect(profile(desktop: true, cores: 24).threads, 9);
+      expect(profile(desktop: true, cores: 4).threads, 2);
     });
 
     test('phones keep the native auto choice', () {

@@ -73,8 +73,14 @@ class TpsOptimizerService extends GetxService {
   /// Keep KV under this share of the visible RAM.
   static const double _kvRamShare = 0.25;
 
-  /// Desktops measured: 8 threads beats 6 and 4; 24 (SMT) collapses.
-  static const int _desktopMaxThreads = 8;
+  /// Desktops measured on this fleet:
+  ///  * 8 logical cores  -> 6 threads best, 8 collapses (0.29 vs 2.78 TPS)
+  ///  * 24 logical cores -> 9 threads best (32.8 TPS), 24 collapses
+  /// Rule: two threads fewer than the logical count on small CPUs, 9 on big.
+  static int desktopThreadsFor(int logicalCores) {
+    if (logicalCores <= 8) return logicalCores > 2 ? logicalCores - 2 : logicalCores;
+    return 9;
+  }
 
   final HiveService _hive = Get.find<HiveService>();
   final DeviceInfoService _device = Get.find<DeviceInfoService>();
@@ -150,7 +156,7 @@ class TpsOptimizerService extends GetxService {
         : cluster.workers.fold<int>(0, (sum, w) => sum + (w.ramMb ?? 0));
     final cpu = cluster?.localCpuDevice.value;
     final cores =
-        cpu == null ? _desktopMaxThreads : (cpu.allocatedCores > 0 ? cpu.allocatedCores : cpu.logicalCores);
+        cpu == null ? 8 : (cpu.allocatedCores > 0 ? cpu.allocatedCores : cpu.logicalCores);
 
     return computeProfile(
       localRamGb: _device.availableRamGB.value,
@@ -190,7 +196,7 @@ class TpsOptimizerService extends GetxService {
     // Threads: phones keep the native big-core auto choice (0).
     int threads = 0;
     if (desktop) {
-      threads = cores > _desktopMaxThreads ? _desktopMaxThreads : cores;
+      threads = desktopThreadsFor(cores);
     }
 
     return TpsProfile(
