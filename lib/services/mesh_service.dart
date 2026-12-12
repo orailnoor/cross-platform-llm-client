@@ -33,7 +33,6 @@ import 'dart:io'
         HttpRequest,
         HttpServer,
         HttpClientRequest,
-        HttpClientResponse,
         HttpStatus,
         InternetAddress,
         InternetAddressType,
@@ -49,7 +48,9 @@ import 'app_log_service.dart';
 import 'cluster_service.dart';
 import 'hive_service.dart';
 import 'inference_service.dart';
+import 'mesh/mesh_discovery.dart';
 import 'mesh/mesh_logic.dart';
+import 'mesh/mesh_security.dart';
 import 'system_ai_service.dart';
 import '../models/node_metrics.dart';
 import '../models/cluster_task.dart';
@@ -219,6 +220,20 @@ class MeshClusterService extends GetxService {
   /// heartbeats survive an app restart.
   Map<String, MeshPeerMeta> _announced = {};
 
+  /// Passcode-derived HMAC key (never the passcode itself) and the public
+  /// group id derived from it. Null when no mesh passcode is configured.
+  List<int>? _passcodeKey;
+  String? _groupId;
+
+  /// LAN discovery used by autoconnect when a passcode is set.
+  MeshDiscovery? _discovery;
+
+  /// Rejects replayed control-plane requests.
+  final _replay = MeshReplayCache();
+
+  /// Rate-limits network work triggered by repeated discovery announcements.
+  final _lastDiscoveryAt = <String, int>{};
+
   /// Set when this device should (re)load the model as master: after a
   /// failover claim or a user master pick, so an idle master doesn't
   /// auto-load a model the user never asked for.
@@ -259,6 +274,10 @@ class MeshClusterService extends GetxService {
           MeshPeerMeta.fromMap((e.value as Map).cast<String, dynamic>());
       if (meta != null) _announced[e.key.toString()] = meta;
     }
+    _passcodeKey =
+        MeshSecurity.tryHexDecode(_hive.getSetting<String>('mesh_passcode_key'));
+    _groupId =
+        _passcodeKey == null ? null : MeshSecurity.groupId(_passcodeKey!);
     // Migration from the old Master/Worker switch.
     final wasEnabled =
         _hive.getSetting<bool>('mesh_cluster_enabled') ??
@@ -293,6 +312,8 @@ class MeshClusterService extends GetxService {
   void onClose() {
     _heartbeatTimer?.cancel();
     _rebalanceTimer?.cancel();
+    _autoconnectTimer?.cancel();
+    _discovery?.stop();
     _controlServer?.close(force: true);
     super.onClose();
   }
@@ -357,6 +378,8 @@ class MeshClusterService extends GetxService {
     _rebalanceTimer?.cancel();
     _autoconnectTimer?.cancel();
     _autoconnectTimer = null;
+    _discovery?.stop();
+    _discovery = null;
     _controlServer?.close(force: true);
     _controlServer = null;
     masterId.value = null;
@@ -368,6 +391,46 @@ class MeshClusterService extends GetxService {
   }
 
   // ── Autoconnect ────────────────────────────────────────────────────────
+
+  /// Whether a mesh passcode is configured. Only the HMAC key derived from
+  /// it is stored, never the passcode itself.
+  bool get hasPasscode => _passcodeKey != null;
+
+  /// Public group id derived from the passcode (safe to show/share).
+  String? get meshGroupId => _groupId;
+
+  /// Sets the shared mesh passcode. Devices that entered the same passcode
+  /// derive the same key and therefore find and trust each other.
+  Future<void> setPasscode(String passcode) async {
+    final trimmed = passcode.trim();
+    if (trimmed.isEmpty) {
+      await clearPasscode();
+      return;
+    }
+    final key = MeshSecurity.deriveKey(trimmed);
+    _passcodeKey = key;
+    _groupId = MeshSecurity.groupId(key);
+    await _hive.setSetting('mesh_passcode_key', MeshSecurity.hex(key));
+    await _hive.setSetting('mesh_group_id', _groupId);
+    await _discovery?.stop();
+    _discovery = null;
+    _log('security',
+        message: 'Mesh passcode set: only devices with the same passcode '
+            'can connect');
+    _syncAutoconnect();
+  }
+
+  Future<void> clearPasscode() async {
+    _passcodeKey = null;
+    _groupId = null;
+    await _hive.setSetting('mesh_passcode_key', null);
+    await _hive.setSetting('mesh_group_id', null);
+    await _discovery?.stop();
+    _discovery = null;
+    _log('security',
+        message: 'Mesh passcode removed: the mesh API is open to the LAN');
+    _syncAutoconnect();
+  }
 
   /// Turns automatic joining of nearby devices on/off. Persisted.
   Future<void> setAutoconnect(bool value) async {
@@ -383,16 +446,108 @@ class MeshClusterService extends GetxService {
   void _syncAutoconnect() {
     _autoconnectTimer?.cancel();
     _autoconnectTimer = null;
+    unawaited(_syncDiscovery());
     if (!clusterEnabled.value || !autoconnect.value) return;
     _autoconnectTimer = Timer.periodic(
         const Duration(seconds: 15), (_) => unawaited(_autoconnectTick()));
     unawaited(_autoconnectTick());
   }
 
-  /// One autoconnect round: browse the LAN for worker advertisements and add
-  /// every device that isn't part of the mesh yet.
+  /// Starts/stops passcode-grouped LAN discovery alongside autoconnect.
+  Future<void> _syncDiscovery() async {
+    final key = _passcodeKey;
+    if (!clusterEnabled.value || !autoconnect.value || key == null) {
+      await _discovery?.stop();
+      _discovery = null;
+      return;
+    }
+    if (_discovery?.running ?? false) return;
+    final discovery = MeshDiscovery(
+      nodeId: nodeId,
+      nodeName: nodeName,
+      controlPort: controlPort,
+      key: key,
+      onPeer: (peer) => unawaited(_onDiscoveredPeer(peer)),
+      rpcEndpoint: () {
+        final worker = Get.find<ClusterService>().worker.value;
+        return worker.running
+            ? '${_selfLanAddress() ?? ''}:${_workerPort()}'
+            : null;
+      },
+      masterId: () => masterId.value,
+    );
+    _discovery = discovery;
+    await discovery.start();
+  }
+
+  /// A device of the same passcode group answered. It may be the master
+  /// (which often runs no RPC worker), so it is folded in as a mesh node
+  /// even when there is nothing to pair.
+  Future<void> _onDiscoveredPeer(MeshDiscoveryPeer peer) async {
+    if (!clusterEnabled.value || !autoconnect.value || peer.id == nodeId) {
+      return;
+    }
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final isNew = !_announced.containsKey(peer.id);
+    final last = _lastDiscoveryAt[peer.id] ?? 0;
+    if (!isNew && now - last < 15000) return;
+    _lastDiscoveryAt[peer.id] = now;
+
+    _rememberAnnounced(peer.id, peer.name, peer.controlEndpoint);
+
+    final theirMaster = peer.masterId;
+    if (theirMaster != null &&
+        theirMaster != nodeId &&
+        (masterId.value == null ||
+            (masterId.value == nodeId && preferredMaster == null))) {
+      masterId.value = theirMaster;
+      _log('master',
+          deviceId: theirMaster,
+          deviceName: _name(theirMaster),
+          message: '${_name(theirMaster)} is the master of this mesh');
+      _adoptMasterNode(
+          theirMaster,
+          theirMaster == peer.id ? peer.name : _name(theirMaster),
+          theirMaster == peer.id ? peer.controlEndpoint : 'unknown');
+    }
+
+    // Pair the worker half only when the peer advertises an RPC worker.
+    final rpc = peer.rpcEndpoint;
+    if (rpc != null && rpc.isNotEmpty) {
+      final cluster = Get.find<ClusterService>();
+      if (!cluster.workers.any((w) => w.endpoint == rpc)) {
+        final cport = int.tryParse(peer.controlEndpoint.split(':').last);
+        final error = await cluster.addManual(rpc,
+            peerNodeId: peer.id,
+            peerControlPort: cport,
+            peerName: peer.name);
+        if (error == null) {
+          _log('paired',
+              deviceId: peer.id,
+              deviceName: peer.name,
+              message:
+                  '${peer.name} ($rpc) joined the mesh (autoconnect)');
+        } else {
+          _log('error',
+              message: 'Autoconnect could not add ${peer.name}: $error');
+        }
+      }
+    }
+
+    await _announceToEndpoint(peer.controlEndpoint);
+    _rebuildNodes();
+    _runElection(reason: 'discovered ${peer.name}');
+  }
+
+  /// One autoconnect round. With a passcode, LAN discovery does the work
+  /// (it also finds masters without an RPC worker); without one, the old
+  /// worker-only nearby scan is kept.
   Future<void> _autoconnectTick() async {
     if (!clusterEnabled.value || !autoconnect.value) return;
+    if (_passcodeKey != null) {
+      await _discovery?.announce();
+      return;
+    }
     final cluster = Get.find<ClusterService>();
     if (!ClusterService.isSupported || cluster.isScanning.value) return;
     try {
@@ -404,7 +559,8 @@ class MeshClusterService extends GetxService {
     var joined = false;
     for (final worker in cluster.found.toList()) {
       if (cluster.isAdded(worker)) continue;
-      final error = await cluster.addFound(worker);
+      final error = await cluster.addManual(worker.endpoint,
+          peerNodeId: worker.id, peerName: worker.name);
       if (error == null) {
         joined = true;
         _log('paired',
@@ -740,6 +896,7 @@ class MeshClusterService extends GetxService {
       final req = await client
           .getUrl(Uri.parse('http://$endpoint/mesh/info'))
           .timeout(_probeTimeout);
+      _signRequest(req, const []);
       final res = await req.close().timeout(_probeTimeout);
       final body = await res.transform(utf8.decoder).join();
       client.close(force: true);
@@ -759,6 +916,7 @@ class MeshClusterService extends GetxService {
       final req = await client
           .getUrl(Uri.parse('http://$endpoint/mesh/ping'))
           .timeout(_probeTimeout);
+      _signRequest(req, const []);
       final res = await req.close().timeout(_probeTimeout);
       await res.drain();
       client.close(force: true);
@@ -1176,6 +1334,13 @@ class MeshClusterService extends GetxService {
   Future<void> _handleControlRequest(HttpRequest request) async {
     try {
       final path = request.uri.path;
+      final bodyBytes = await _readBodyBytes(request);
+      if (!_authorized(request, bodyBytes)) {
+        await _json(request, {'error': 'unauthorized'},
+            status: HttpStatus.unauthorized);
+        return;
+      }
+      final body = _decodeJson(bodyBytes);
       switch (path) {
         case '/mesh/info':
         case '/mesh/ping':
@@ -1187,15 +1352,15 @@ class MeshClusterService extends GetxService {
             ],
           });
         case '/mesh/announce':
-          await _handleAnnounce(request);
+          await _handleAnnounce(request, body);
         case '/mesh/set-master':
-          await _handleSetMaster(request);
+          await _handleSetMaster(request, body);
         case '/mesh/pair':
-          await _handlePair(request);
+          await _handlePair(request, body);
         case '/mesh/load':
-          await _handleLoad(request);
+          await _handleLoad(request, body);
         case '/mesh/chat':
-          await _handleChat(request);
+          await _handleChat(request, body);
         case '/mesh/metrics':
           await _json(request, await _metricsJson());
         case '/mesh/tasks':
@@ -1203,11 +1368,11 @@ class MeshClusterService extends GetxService {
         case '/mesh/locks':
           await _json(request, {'locks': [for (final l in _effectiveLocks()) l.toMap()]});
         case '/mesh/lock':
-          await _handleLockAcquire(request);
+          await _handleLockAcquire(request, body);
         case '/mesh/unlock':
-          await _handleUnlock(request);
+          await _handleUnlock(request, body);
         case '/mesh/lock-renew':
-          await _handleLockRenew(request);
+          await _handleLockRenew(request, body);
         default:
           await _json(request, {'error': 'not found'},
               status: HttpStatus.notFound);
@@ -1218,6 +1383,60 @@ class MeshClusterService extends GetxService {
             status: HttpStatus.internalServerError);
       } catch (_) {}
     }
+  }
+
+  /// Checks the HMAC headers on a control-plane request. Without a passcode
+  /// the mesh keeps its old open behaviour; with one, every request must be
+  /// signed with the passcode-derived key and carry a fresh nonce.
+  bool _authorized(HttpRequest request, List<int> body) {
+    final key = _passcodeKey;
+    if (key == null) return true;
+    final node = request.headers.value('x-plm-node');
+    final ts = int.tryParse(request.headers.value('x-plm-ts') ?? '');
+    final nonce = request.headers.value('x-plm-nonce');
+    final signature = request.headers.value('x-plm-sig');
+    if (node == null ||
+        node.isEmpty ||
+        ts == null ||
+        nonce == null ||
+        signature == null) {
+      return false;
+    }
+    if (!MeshSecurity.verify(
+      key: key,
+      nodeId: node,
+      tsMs: ts,
+      nonce: nonce,
+      method: request.method,
+      path: request.uri.path,
+      body: body,
+      signature: signature,
+    )) {
+      return false;
+    }
+    return _replay.accept(nodeId: node, nonce: nonce, tsMs: ts);
+  }
+
+  /// Adds the passcode-derived HMAC headers to an outgoing request.
+  void _signRequest(HttpClientRequest request, List<int> body) {
+    final key = _passcodeKey;
+    if (key == null) return;
+    final ts = DateTime.now().millisecondsSinceEpoch;
+    final nonce = MeshSecurity.newNonce();
+    final signature = MeshSecurity.sign(
+      key: key,
+      nodeId: nodeId,
+      tsMs: ts,
+      nonce: nonce,
+      method: request.method,
+      path: request.uri.path,
+      body: body,
+    );
+    request.headers
+      ..set('x-plm-node', nodeId)
+      ..set('x-plm-ts', '$ts')
+      ..set('x-plm-nonce', nonce)
+      ..set('x-plm-sig', signature);
   }
 
   Map<String, dynamic> _infoJson() {
@@ -1287,8 +1506,7 @@ class MeshClusterService extends GetxService {
     }
   }
 
-  Future<void> _handleAnnounce(HttpRequest request) async {
-    final body = await _readJson(request);
+  Future<void> _handleAnnounce(HttpRequest request, Map<String, dynamic> body) async {
     final senderId = body['id'] as String?;
     final senderName = (body['name'] as String?) ?? senderId ?? 'unknown';
     final senderMaster = body['master'] as String?;
@@ -1360,8 +1578,7 @@ class MeshClusterService extends GetxService {
     await _json(request, _infoJson());
   }
 
-  Future<void> _handleSetMaster(HttpRequest request) async {
-    final body = await _readJson(request);
+  Future<void> _handleSetMaster(HttpRequest request, Map<String, dynamic> body) async {
     final id = body['id'] as String?;
     final by = body['by'] as String?;
     if (id == null) {
@@ -1389,8 +1606,7 @@ class MeshClusterService extends GetxService {
   }
 
   /// Headless helper for tests/automation: pair an RPC endpoint into the mesh.
-  Future<void> _handlePair(HttpRequest request) async {
-    final body = await _readJson(request);
+  Future<void> _handlePair(HttpRequest request, Map<String, dynamic> body) async {
     final host = body['host'] as String?;
     final port = (body['port'] as num?)?.toInt();
     final id = body['id'] as String?;
@@ -1413,8 +1629,7 @@ class MeshClusterService extends GetxService {
   }
 
   /// Headless helper for tests/automation: load a GGUF on this device.
-  Future<void> _handleLoad(HttpRequest request) async {
-    final body = await _readJson(request);
+  Future<void> _handleLoad(HttpRequest request, Map<String, dynamic> body) async {
     final path = body['path'] as String?;
     if (path == null || !await File(path).exists()) {
       await _json(request, {'error': 'path required'},
@@ -1433,8 +1648,7 @@ class MeshClusterService extends GetxService {
   }
 
   /// Streaming chat for other mesh nodes: ndjson token chunks.
-  Future<void> _handleChat(HttpRequest request) async {
-    final body = await _readJson(request);
+  Future<void> _handleChat(HttpRequest request, Map<String, dynamic> body) async {
     // Peers can explicitly ask for this device's built-in system model
     // (Gemini Nano / Apple Intelligence) instead of the loaded GGUF.
     if ((body['mode'] ?? '').toString() == 'system') {
@@ -1696,8 +1910,7 @@ class MeshClusterService extends GetxService {
     return map;
   }
 
-  Future<void> _handleLockAcquire(HttpRequest request) async {
-    final body = await _readJson(request);
+  Future<void> _handleLockAcquire(HttpRequest request, Map<String, dynamic> body) async {
     final resource = body['resource'] as String?;
     if (resource == null || resource.isEmpty) {
       await _json(request, {'error': 'resource required'},
@@ -1722,8 +1935,7 @@ class MeshClusterService extends GetxService {
     }
   }
 
-  Future<void> _handleUnlock(HttpRequest request) async {
-    final body = await _readJson(request);
+  Future<void> _handleUnlock(HttpRequest request, Map<String, dynamic> body) async {
     final lockId = body['lockId'] as String?;
     if (lockId != null) {
       final ok = lockStore.release(lockId);
@@ -1736,8 +1948,7 @@ class MeshClusterService extends GetxService {
     await _json(request, {'ok': true, 'released': released});
   }
 
-  Future<void> _handleLockRenew(HttpRequest request) async {
-    final body = await _readJson(request);
+  Future<void> _handleLockRenew(HttpRequest request, Map<String, dynamic> body) async {
     final lockId = body['lockId'] as String?;
     if (lockId == null) {
       await _json(request, {'error': 'lockId required'},
@@ -1754,15 +1965,24 @@ class MeshClusterService extends GetxService {
     await _json(request, lock.toMap());
   }
 
-  Future<Map<String, dynamic>> _readJson(HttpRequest request) async {
+  /// Reads the request body once (bounded), so the same bytes can be
+  /// authenticated and then parsed by the handler.
+  Future<List<int>> _readBodyBytes(HttpRequest request) async {
+    const maxBody = 1024 * 1024;
+    final builder = BytesBuilder(copy: false);
     try {
-      final builder = BytesBuilder(copy: false);
       await for (final chunk in request.timeout(const Duration(seconds: 5))) {
         builder.add(chunk);
+        if (builder.length > maxBody) break;
       }
-      final body = utf8.decode(builder.takeBytes());
-      if (body.isEmpty) return {};
-      final decoded = jsonDecode(body);
+    } catch (_) {}
+    return builder.takeBytes();
+  }
+
+  Map<String, dynamic> _decodeJson(List<int> bytes) {
+    if (bytes.isEmpty) return {};
+    try {
+      final decoded = jsonDecode(utf8.decode(bytes));
       return decoded is Map ? Map<String, dynamic>.from(decoded) : {};
     } catch (_) {
       return {};
@@ -1819,7 +2039,7 @@ class MeshClusterService extends GetxService {
       final req = await client
           .postUrl(Uri.parse('http://$endpoint/mesh/announce'))
           .timeout(_probeTimeout);
-      req.add(utf8.encode(jsonEncode({
+      final payload = utf8.encode(jsonEncode({
         'id': nodeId,
         'name': nodeName,
         'master': masterId.value,
@@ -1827,7 +2047,9 @@ class MeshClusterService extends GetxService {
         'modelPath': modelPathOverride ?? _modelPath(),
         'sinceMs': _sinceMs(),
         'controlEndpoint': '${_selfLanAddress() ?? '127.0.0.1'}:$controlPort',
-      })));
+      }));
+      _signRequest(req, payload);
+      req.add(payload);
       final res = await req.close().timeout(_probeTimeout);
       final body = await res.transform(utf8.decoder).join();
       client.close(force: true);
@@ -1870,13 +2092,15 @@ class MeshClusterService extends GetxService {
             .postUrl(Uri.parse('http://$endpoint/mesh/set-master'))
             .timeout(_probeTimeout);
         final inference = Get.find<InferenceService>();
-        req.add(utf8.encode(jsonEncode({
+        final payload = utf8.encode(jsonEncode({
           'id': id,
           'by': nodeId,
           'modelLoaded': inference.isModelLoaded.value,
           'modelName': inference.loadedModelName.value,
           'modelPath': _modelPath(),
-        })));
+        }));
+        _signRequest(req, payload);
+        req.add(payload);
         final res = await req.close().timeout(_probeTimeout);
         await res.drain();
         client.close(force: true);
@@ -1954,13 +2178,15 @@ class MeshClusterService extends GetxService {
           .postUrl(Uri.parse('http://$endpoint/mesh/chat'))
           .timeout(_probeTimeout);
       req.headers.contentType = ContentType.json;
-      req.add(utf8.encode(jsonEncode({
+      final payload = utf8.encode(jsonEncode({
         'prompt': prompt,
         if (systemPrompt != null) 'systemPrompt': systemPrompt,
         if (history != null)
           'history': [for (final m in history) {'role': m['role'], 'content': m['content']}],
         if (maxTokens != null) 'maxTokens': maxTokens,
-      })));
+      }));
+      _signRequest(req, payload);
+      req.add(payload);
       final res = await req.close().timeout(const Duration(minutes: 10));
       if (res.statusCode != 200) {
         final body = await res.transform(utf8.decoder).join();

@@ -52,6 +52,7 @@ dependencies:
   # Utils
   uuid: ^4.5.0
   intl: ^0.19.0
+  crypto: ^3.0.8
 
   # Background / Boot Persistence
   flutter_background_service: ^5.0.5

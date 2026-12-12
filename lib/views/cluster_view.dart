@@ -27,6 +27,7 @@ class ClusterView extends StatefulWidget {
 
 class _ClusterViewState extends State<ClusterView> {
   final ClusterService cluster = Get.find<ClusterService>();
+  final TextEditingController _passcodeController = TextEditingController();
   late final MeshClusterService mesh;
   Timer? _wifiTimer;
 
@@ -49,6 +50,7 @@ class _ClusterViewState extends State<ClusterView> {
   @override
   void dispose() {
     _wifiTimer?.cancel();
+    _passcodeController.dispose();
     super.dispose();
   }
 
@@ -72,7 +74,7 @@ class _ClusterViewState extends State<ClusterView> {
                   : mesh.disableCluster(),
             ),
             const SizedBox(height: 12),
-            AppGroup(children: [
+            AppGroup(dividerIndent: 56, children: [
               AppRow(
                 icon: Icons.sync_rounded,
                 title: 'Autoconnect',
@@ -82,6 +84,17 @@ class _ClusterViewState extends State<ClusterView> {
                 trailing: Switch.adaptive(
                   value: mesh.autoconnect.value,
                   onChanged: (value) => mesh.setAutoconnect(value),
+                ),
+              ),
+              AppRow(
+                icon: Icons.lock_rounded,
+                title: 'Mesh passcode',
+                subtitle: mesh.hasPasscode
+                    ? 'Protected · only devices with the same passcode connect'
+                    : 'Open · any device on the LAN can reach this mesh',
+                trailing: TextButton(
+                  onPressed: _editPasscode,
+                  child: Text(mesh.hasPasscode ? 'Change' : 'Set'),
                 ),
               ),
             ]),
@@ -191,6 +204,56 @@ class _ClusterViewState extends State<ClusterView> {
         ],
       ),
     );
+  }
+
+  /// Sets or removes the shared mesh passcode. Devices that entered the
+  /// same passcode find and authenticate each other automatically.
+  Future<void> _editPasscode() async {
+    _passcodeController.clear();
+    final result = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Mesh passcode'),
+        content: TextField(
+          controller: _passcodeController,
+          autofocus: true,
+          obscureText: true,
+          decoration: const InputDecoration(
+            hintText: 'Shared passcode',
+            helperText: 'Same passcode on every device. Protects the mesh '
+                'API; it is not transport encryption.',
+            helperMaxLines: 3,
+          ),
+          onSubmitted: (value) => Navigator.pop(ctx, value),
+        ),
+        actions: [
+          if (mesh.hasPasscode)
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, ''),
+              child: const Text('Remove'),
+            ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, _passcodeController.text),
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    );
+    if (result == null) return;
+    if (result.trim().isEmpty) {
+      await mesh.clearPasscode();
+      showToast('Passcode removed',
+          'The mesh API is open to every device on the LAN.',
+          tone: ToastTone.warning);
+    } else {
+      await mesh.setPasscode(result);
+      showToast('Passcode saved',
+          'Devices with the same passcode connect automatically.');
+    }
   }
 
   // ── Nodes ────────────────────────────────────────────────────────────
