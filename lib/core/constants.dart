@@ -87,6 +87,17 @@ class AppConstants {
   static const String keyFontScale = 'font_scale';
   static const String keyBatchModeWarningAccepted =
       'batch_mode_warning_accepted';
+
+  /// Live TPS optimizer: automatically re-tunes threads/context/GPU layers
+  /// when the device state changes (RAM pressure, cluster workers joining).
+  static const String keyTpsAutoOptimize = 'tps_auto_optimize';
+
+  /// Last profile applied by the optimizer (JSON), for the UI + debug.
+  static const String keyTpsLastProfile = 'tps_last_profile';
+
+  /// Qwen4-35B-A3B merged model (Uncensored + Pi LoRAs). Set the Hugging Face
+  /// repo once the GGUF is uploaded; the catalog entry only appears when set.
+  static const String qwen4MergedRepo = '';
   static const String keyAgentMeshCurrentHost = 'agent_mesh_current_host';
   static const String keyAgentMeshActiveAgent = 'agent_mesh_active_agent';
   static const String agentMeshHostsBox = 'agent_mesh_hosts';
@@ -179,7 +190,7 @@ class AppConstants {
   }
 
   // Available Models for Download
-  static const List<Map<String, String>> availableModels = [
+  static const List<Map<String, String>> _availableModels = [
     {
       'name': 'Qwen 3 0.6B (LiteRT-LM)',
       'filename': 'Qwen3-0.6B.litertlm',
@@ -538,6 +549,36 @@ class AppConstants {
       'template': 'sd',
     },
   ];
+
+  /// Catalog entries. The Qwen4 merged model only shows up once its
+  /// Hugging Face repo is configured ([qwen4MergedRepo]).
+  static List<Map<String, String>> get availableModels => [
+        ..._availableModels,
+        if (qwen4MergedRepo.isNotEmpty) ...[
+          {
+            'name': 'Qwen4 35B-A3B Merged Uncensored (IQ2_XXS)',
+            'filename': 'Qwen4-35B-A3B-Merged-IQ2_XXS.gguf',
+            'url':
+                'https://huggingface.co/$qwen4MergedRepo/resolve/main/Qwen4-35B-A3B-Merged-IQ2_XXS.gguf',
+            'size': '25.3 GB',
+            'description':
+                'Merged Qwen4 35B-A3B (Uncensored + Pi LoRA), 3B active MoE — desktop or Phone cluster',
+            'template': 'chatml',
+            'recommended': 'uncensored',
+          },
+          {
+            'name': 'Qwen4 35B-A3B Merged Uncensored (Q4_K_M)',
+            'filename': 'Qwen4-35B-A3B-Merged-Q4_K_M.gguf',
+            'url':
+                'https://huggingface.co/$qwen4MergedRepo/resolve/main/Qwen4-35B-A3B-Merged-Q4_K_M.gguf',
+            'size': '36.1 GB',
+            'description':
+                'Merged Qwen4 35B-A3B (Uncensored + Pi LoRA), higher quality Q4_K_M — 60 GB+ RAM node',
+            'template': 'chatml',
+            'recommended': 'uncensored',
+          },
+        ],
+      ];
 
   // Cloud API Endpoints
   static const String openaiEndpoint =

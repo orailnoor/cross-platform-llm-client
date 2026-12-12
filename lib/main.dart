@@ -35,6 +35,7 @@ import 'services/lan_model_share_service.dart';
 import 'services/shared_storage_service.dart';
 import 'services/image_generation_notification_service.dart';
 import 'services/runtimes/runtime_manager.dart';
+import 'services/tps_optimizer_service.dart';
 import 'core/constants.dart';
 
 void main() {
@@ -101,6 +102,15 @@ void main() {
 
     if (ClusterService.isSupported) Get.put(ClusterService(), permanent: true);
     Get.put(InferenceService());
+    // Live TPS optimizer: re-tunes threads/context when RAM or cluster
+    // membership changes. Runs after the services it observes.
+    await Get.putAsync(() => TpsOptimizerService().init().timeout(
+          const Duration(seconds: 5),
+          onTimeout: () {
+            appLog.error('TpsOptimizerService.init timed out');
+            return TpsOptimizerService();
+          },
+        ));
     if (MeshClusterService.isSupported) {
       Get.put(MeshClusterService(), permanent: true);
     }
