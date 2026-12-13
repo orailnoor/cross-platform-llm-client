@@ -34,6 +34,7 @@ import 'services/crash_reporting_service.dart';
 import 'services/lan_model_share_service.dart';
 import 'services/shared_storage_service.dart';
 import 'services/image_generation_notification_service.dart';
+import 'services/workspace_service.dart';
 import 'services/runtimes/runtime_manager.dart';
 import 'services/tps_optimizer_service.dart';
 import 'core/constants.dart';
@@ -74,9 +75,14 @@ void main() {
       ]);
     }
 
-    // Initialize Hive
-    await Hive.initFlutter(
-        Platform.environment['PRIVATELM_DATA_DIR']);
+    // Initialize Hive. A headless node can point PRIVATELM_DATA_DIR at an
+    // absolute directory; otherwise use the platform documents directory.
+    final dataDir = Platform.environment['PRIVATELM_DATA_DIR'];
+    if (dataDir != null && dataDir.isNotEmpty) {
+      Hive.init(dataDir);
+    } else {
+      await Hive.initFlutter();
+    }
 
     // Register global services
     await Get.putAsync(() => HiveService().init().timeout(
@@ -86,6 +92,7 @@ void main() {
             return HiveService();
           },
         ));
+    Get.put(WorkspaceService(), permanent: true);
     Get.put(T3AgentService());
     Get.put(AgentMeshService());
     await Get.putAsync(() => DeviceInfoService().init().timeout(

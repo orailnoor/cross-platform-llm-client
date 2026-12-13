@@ -24,6 +24,7 @@ import '../widgets/attachment_preview.dart';
 import '../widgets/chat_bubble.dart';
 import '../widgets/chat_drawer.dart';
 import '../widgets/home_empty_state.dart';
+import 'workspace_view.dart';
 import '../core/ui.dart';
 import '../widgets/thought_disclosure.dart';
 import '../core/haptics.dart';
@@ -185,6 +186,24 @@ class ChatView extends GetView<ChatController> {
         );
       }),
       actions: [
+        Obx(() {
+          final ws = controller.activeWorkspace;
+          final active = ws != null;
+          return IconButton(
+            tooltip: active ? 'Workspace: ${ws.name}' : 'Workspace',
+            onPressed: () {
+              FocusManager.instance.primaryFocus?.unfocus();
+              showWorkspaceSheet(context);
+            },
+            icon: Icon(
+              active ? Icons.workspaces_rounded : Icons.workspaces_outline,
+              size: 20,
+              color: active
+                  ? _appleBlue(context)
+                  : (isDark ? Colors.white : Colors.black),
+            ),
+          );
+        }),
         Obx(() {
           if (controller.messages.isEmpty) return const SizedBox.shrink();
           final usage = _contextUsage();

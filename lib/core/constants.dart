@@ -6,6 +6,7 @@ class AppConstants {
   static const String chatMessagesBox = 'chat_messages';
   static const String tasksBox = 'tasks';
   static const String settingsBox = 'settings';
+  static const String workspacesBox = 'workspaces';
 
   // Settings Keys
   static const String keyInferenceMode =
@@ -180,6 +181,11 @@ class AppConstants {
   // System Prompt for Uncensored Models
   static const String uncensoredSystemPrompt =
       '''You are AI Chat running with an uncensored local model. Be direct, mature, and conversational. Avoid moralizing or unnecessary disclaimers, but keep answers accurate and do not help with real-world harm, abuse, or illegal activity.''';
+
+  /// Appended to the system prompt so the model knows it can render
+  /// interactive artifacts (client-side executed HTML/JS) in the chat.
+  static const String artifactToolPrompt =
+      '''Rendering tool: you can draw graphics and interactive elements in this chat. When a visual helps (chart, diagram, animation, widget), include a fenced code block tagged `html` containing ONE complete, self-contained HTML document with inline CSS and JavaScript. Never use external resources (CDNs, fonts, images or network requests) - everything must be inline. Keep it responsive and small.''';
 
   static bool isUncensoredModelName(String value) {
     final lower = value.toLowerCase();

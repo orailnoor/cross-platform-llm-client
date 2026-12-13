@@ -17,6 +17,7 @@ import '../core/constants.dart';
 import '../core/ui.dart';
 import '../models/chat_message.dart';
 import '../models/chat_session.dart';
+import '../models/workspace.dart';
 import '../ffi/sd_ffi_bindings.dart';
 import '../services/hive_service.dart';
 import '../services/inference_service.dart';
@@ -30,6 +31,7 @@ import '../services/local_image_service.dart';
 import '../services/app_log_service.dart';
 import '../services/image_generation_notification_service.dart';
 import '../services/document_extractor_service.dart';
+import '../services/workspace_service.dart';
 import '../utils/thought_parser.dart';
 
 const int _visionImageMaxSide = 768;
@@ -65,6 +67,14 @@ class ChatController extends GetxController {
   final sessions = <ChatSession>[].obs;
   final messages = <ChatMessage>[].obs;
   final currentSessionId = ''.obs;
+
+  /// Workspace assigned to the open chat (shared files + instructions).
+  final currentWorkspaceId = Rxn<String>();
+  Workspace? get activeWorkspace {
+    if (!Get.isRegistered<WorkspaceService>()) return null;
+    return Get.find<WorkspaceService>().byId(currentWorkspaceId.value);
+  }
+
   final isLoading = false.obs;
   final inputText = ''.obs;
   final selectedImagePath = Rxn<String>();
@@ -192,10 +202,28 @@ class ChatController extends GetxController {
 
   void createNewChat() {
     final id = _uuid.v4();
-    final session = ChatSession(id: id, title: 'New Chat');
+    final session = ChatSession(
+      id: id,
+      title: 'New Chat',
+      workspaceId: currentWorkspaceId.value,
+    );
     _hive.saveSession(id, session.toMap());
     sessions.insert(0, session);
     openChat(id);
+  }
+
+  /// Assigns (or clears) the workspace for the open chat. Kept in memory even
+  /// before the first message so a fresh chat can be created inside it.
+  void assignWorkspace(String? workspaceId) {
+    currentWorkspaceId.value =
+        (workspaceId == null || workspaceId.isEmpty) ? null : workspaceId;
+    final sid = currentSessionId.value;
+    if (sid.isEmpty) return;
+    final idx = sessions.indexWhere((s) => s.id == sid);
+    if (idx < 0) return;
+    final updated = sessions[idx].copyWith(workspaceId: currentWorkspaceId.value);
+    sessions[idx] = updated;
+    _hive.saveSession(updated.id, updated.toMap());
   }
 
   void _resetInferenceContext() {
@@ -208,6 +236,8 @@ class ChatController extends GetxController {
   void openChat(String sessionId) {
     stopGenerating();
     currentSessionId.value = sessionId;
+    final session = sessions.firstWhereOrNull((s) => s.id == sessionId);
+    currentWorkspaceId.value = session?.workspaceId;
     final raw = _hive.getMessagesForChat(sessionId);
     messages.value = raw.map((m) => ChatMessage.fromMap(m)).toList()
       ..sort((a, b) => a.timestamp.compareTo(b.timestamp));
@@ -227,6 +257,7 @@ class ChatController extends GetxController {
     sessions.removeWhere((s) => s.id == sessionId);
     if (currentSessionId.value == sessionId) {
       currentSessionId.value = '';
+      currentWorkspaceId.value = null;
       messages.clear();
     }
   }
@@ -1107,9 +1138,21 @@ class ChatController extends GetxController {
         : mode == 'system'
             ? Get.find<SystemAiService>().platformEngineName
             : settings.selectedCloudModelName;
-    return settings.effectiveSystemPromptForModel(
-      modelName,
-    );
+    final base = settings.effectiveSystemPromptForModel(modelName);
+
+    String workspaceBlock = '';
+    final workspace = activeWorkspace;
+    if (workspace != null && Get.isRegistered<WorkspaceService>()) {
+      workspaceBlock = _fitToContext(
+        Get.find<WorkspaceService>().contextBlock(workspace),
+      );
+    }
+
+    return [
+      base,
+      if (workspaceBlock.isNotEmpty) workspaceBlock,
+      AppConstants.artifactToolPrompt,
+    ].join('\n\n');
   }
 
   String _attachmentTypeForExtension(String extension) {

@@ -5,12 +5,17 @@ class ChatSession {
   final DateTime updatedAt;
   final String? lastMessage;
 
+  /// Workspace whose shared files and instructions ride along with every
+  /// message in this chat. Null means no workspace.
+  final String? workspaceId;
+
   ChatSession({
     required this.id,
     String? title,
     DateTime? createdAt,
     DateTime? updatedAt,
     this.lastMessage,
+    this.workspaceId,
   })  : title = title ?? 'New Chat',
         createdAt = createdAt ?? DateTime.now(),
         updatedAt = updatedAt ?? DateTime.now();
@@ -21,6 +26,7 @@ class ChatSession {
         'createdAt': createdAt.toIso8601String(),
         'updatedAt': updatedAt.toIso8601String(),
         'lastMessage': lastMessage,
+        'workspaceId': workspaceId,
       };
 
   factory ChatSession.fromMap(Map<dynamic, dynamic> map) => ChatSession(
@@ -29,12 +35,18 @@ class ChatSession {
         createdAt: DateTime.tryParse(map['createdAt'] ?? '') ?? DateTime.now(),
         updatedAt: DateTime.tryParse(map['updatedAt'] ?? '') ?? DateTime.now(),
         lastMessage: map['lastMessage'],
+        workspaceId: (map['workspaceId'] as String?)?.isEmpty == true
+            ? null
+            : map['workspaceId'],
       );
+
+  static const _unset = Object();
 
   ChatSession copyWith({
     String? title,
     DateTime? updatedAt,
     String? lastMessage,
+    Object? workspaceId = _unset,
   }) =>
       ChatSession(
         id: id,
@@ -42,5 +54,8 @@ class ChatSession {
         createdAt: createdAt,
         updatedAt: updatedAt ?? DateTime.now(),
         lastMessage: lastMessage ?? this.lastMessage,
+        workspaceId: workspaceId == _unset
+            ? this.workspaceId
+            : workspaceId as String?,
       );
 }

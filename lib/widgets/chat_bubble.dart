@@ -3,7 +3,9 @@ import 'package:flutter/services.dart';
 import 'package:flutter_markdown/flutter_markdown.dart';
 import 'package:google_fonts/google_fonts.dart';
 import '../models/chat_message.dart';
+import '../utils/artifact_parser.dart';
 import '../utils/thought_parser.dart';
+import 'artifact_card.dart';
 import 'attachment_preview.dart';
 import 'image_viewer.dart';
 import 'thought_disclosure.dart';
@@ -188,11 +190,19 @@ class ChatBubble extends StatelessWidget {
             styleSheet: _thoughtMarkdownStyle(context),
           ),
         if (answerContent.isNotEmpty)
-          MarkdownBody(
-            data: answerContent,
-            selectable: true,
-            styleSheet: answerStyle(context),
-          ),
+          for (final segment in splitArtifacts(answerContent)) ...[
+            if (segment.text != null && segment.text!.trim().isNotEmpty)
+              MarkdownBody(
+                data: segment.text!,
+                selectable: true,
+                styleSheet: answerStyle(context),
+              ),
+            if (segment.artifact != null)
+              ArtifactCard(
+                artifact: segment.artifact!,
+                messageId: message.id,
+              ),
+          ],
         if (message.fileName != null) ...[
           const SizedBox(height: 10),
           AttachmentPreview(

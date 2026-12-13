@@ -4,6 +4,8 @@ import 'package:google_fonts/google_fonts.dart';
 import '../controllers/chat_controller.dart';
 import '../controllers/home_controller.dart';
 import '../models/chat_session.dart';
+import '../services/workspace_service.dart';
+import '../views/workspace_view.dart';
 import 'tonal_button.dart';
 import '../core/haptics.dart';
 
@@ -225,6 +227,49 @@ class _ChatDrawerState extends State<ChatDrawer> {
               ),
             ),
           ),
+          // Workspaces
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+            child: Material(
+              color: field,
+              borderRadius: BorderRadius.circular(10),
+              child: InkWell(
+                borderRadius: BorderRadius.circular(10),
+                onTap: () {
+                  Haptics.selectionClick();
+                  Navigator.of(context).pop();
+                  WidgetsBinding.instance.addPostFrameCallback((_) {
+                    final ctx = Get.context;
+                    if (ctx != null) showWorkspaceSheet(ctx);
+                  });
+                },
+                child: Padding(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                  child: Row(children: [
+                    Icon(Icons.workspaces_outline, size: 18, color: muted),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text('Workspaces',
+                          style: GoogleFonts.inter(
+                              fontSize: 14.5, color: text)),
+                    ),
+                    Obx(() {
+                      final count =
+                          Get.find<WorkspaceService>().workspaces.length;
+                      if (count == 0) return const SizedBox.shrink();
+                      return Text('$count',
+                          style: GoogleFonts.inter(
+                              fontSize: 12.5, color: muted));
+                    }),
+                    const SizedBox(width: 4),
+                    Icon(Icons.chevron_right_rounded,
+                        size: 18, color: muted),
+                  ]),
+                ),
+              ),
+            ),
+          ),
           // List
           Expanded(child: Obx(() {
             final current = _chat.currentSessionId.value;
@@ -283,6 +328,8 @@ class _ChatDrawerState extends State<ChatDrawer> {
                       active: s.id == current,
                       text: text,
                       selected: selected,
+                      workspaceName:
+                          Get.find<WorkspaceService>().byId(s.workspaceId)?.name,
                       onTap: () => _open(s),
                       onLongPress: () => _confirmDelete(context, s),
                     ),
@@ -308,6 +355,7 @@ class _SessionRow extends StatelessWidget {
   final bool active;
   final Color text;
   final Color selected;
+  final String? workspaceName;
   final VoidCallback onTap;
   final VoidCallback onLongPress;
 
@@ -316,6 +364,7 @@ class _SessionRow extends StatelessWidget {
     required this.active,
     required this.text,
     required this.selected,
+    this.workspaceName,
     required this.onTap,
     required this.onLongPress,
   });
@@ -335,14 +384,23 @@ class _SessionRow extends StatelessWidget {
           highlightColor: selected,
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 11),
-            child: Text(session.title,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: GoogleFonts.inter(
-                    fontSize: 15,
-                    letterSpacing: -0.15,
-                    fontWeight: active ? FontWeight.w600 : FontWeight.w400,
-                    color: text)),
+            child: Row(children: [
+              Expanded(
+                child: Text(session.title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: GoogleFonts.inter(
+                        fontSize: 15,
+                        letterSpacing: -0.15,
+                        fontWeight: active ? FontWeight.w600 : FontWeight.w400,
+                        color: text)),
+              ),
+              if (workspaceName != null) ...[
+                const SizedBox(width: 6),
+                Icon(Icons.workspaces_outline,
+                    size: 13, color: Theme.of(context).hintColor),
+              ],
+            ]),
           ),
         ),
       ),
