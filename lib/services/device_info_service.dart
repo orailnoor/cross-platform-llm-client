@@ -49,12 +49,27 @@ class DeviceInfoService extends GetxService {
         'maxContextSize': 8192,
         'maxSafeTokens': 4096,
       };
-    } else {
+    } else if (ram <= 16) {
       return {
         'contextSize': 8192,
         'maxTokens': 4096,
-        'maxContextSize': 16384,
-        'maxSafeTokens': 4096,
+        'maxContextSize': 32768,
+        'maxSafeTokens': 8192,
+      };
+    } else if (ram <= 32) {
+      return {
+        'contextSize': 16384,
+        'maxTokens': 4096,
+        'maxContextSize': 131072,
+        'maxSafeTokens': 8192,
+      };
+    } else {
+      // Workstations / servers: Qwen4-class models support very large windows.
+      return {
+        'contextSize': 32768,
+        'maxTokens': 8192,
+        'maxContextSize': 262144,
+        'maxSafeTokens': 16384,
       };
     }
   }

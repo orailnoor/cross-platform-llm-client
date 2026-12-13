@@ -220,3 +220,28 @@ warning: load: special_eos_id is not in special_eog_ids - tokenizer config may b
 - **GPU** (Vulkan/CUDA-Build; P2000 ungenügend) oder **b12600 + Unsloth/SGLang/vLLM-nightly**. 
 - **nicht-looped/ kleinere Variante**, **größere Quant** (Q4) nur wenn RAM reicht, **n_ctx↓**, **n_threads tunen**, **EOS-Template prüfen**, **mmproj** für Bild. 
 - Echtes Max-TPS für 26B-looped realistisch nur mit GPU/more RAM; auf **dieser** Config nicht.
+
+---
+
+# UPDATE 2026-12-13 — Qwen4-35B-A3B MERGED (Uncensored + Pi LoRA) DEPLOYED
+
+**Modell:** `Qwen4-35B-A3B-Merged-IQ2_XXS.gguf` (25,3 GB) + `Q4_K_M` (36,1 GB) aus `Qwen/Qwen4-35B-A3B` + `OpenUncensored/...-Uncensored-LoRA` (r=2) + `AtomicChat/...-Pi-LoRA` (r=8, Layer 39 q/v). Shard-weise gemergt (Peak ~8 GB RAM), dann nach GGUF konvertiert und quantisiert. `Looped-AD-Q4` ist **nicht** eingeflossen (Q4-GGUF, andere Base, recurrent-depth).
+
+**Runtime:** `~/qwen4-merge/qwen4-runtime/` = llama.cpp master (kennt `qwen4exp` + `qwen4`-Tokenizer) + `bridge/plm_bridge.cpp`. Die alte flint-runtime kennt den `qwen4`-Pre-Tokenizer nicht (Umlaut-Bug: leere Antworten).
+
+**Gemessen (cluster_bench, 32 Tok, n_ctx 4096):**
+
+| Knoten | Threads | TPS |
+|---|---|---|
+| omarchy 8c/15G (25 GB Modell, disk-bound) | 6 | 0,19–0,30 |
+| omarchy 8c/15G | 8 | 0,12 |
+| **jonaspc 12c/24t/60G** | **8** | **21,2** |
+| jonaspc | 16 | 20,7 |
+| jonaspc | 12 | 19,4 |
+| jonaspc | 24 | 0,39 (kollabiert) |
+
+**Kontrolle:** Flint 6,5 GB auf omarchy: 6 Threads 2,78 TPS, 8 Threads 0,29 → die 8c-CPU ist der Deckel; 15 TPS nur mit RAM+mehr Kernen (jonaspc).
+
+**Deployment:** Qwen4-Node auf jonaspc `:8082` (8 Threads, 32K Kontext, Supervisor) und omarchy `:8082` (6 Threads, 8K); Mesh-Router auf omarchy `:8090` (`FLINT_NODES=...109:8082,...59:8082`) mit Failover (verifiziert: 0,75 s Antwort trotz Ausfall des ersten Knotens).
+
+**OpenCode-Integration:** Provider `qwen4` in `~/.config/opencode/opencode.json` (`qwen4/qwen4-35b-a3b-merged` → `http://127.0.0.1:8082/v1`).
