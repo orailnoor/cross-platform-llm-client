@@ -111,6 +111,21 @@ class LocalPolicy {
 }
 
 class MeshLogic {
+  /// Delay before the next autoconnect round.
+  ///
+  /// Right after activity (a peer was discovered, joined or left) the loop
+  /// retries quickly so a returning device is re-attached in seconds. While
+  /// nothing happens it backs off (5s -> 10s -> 20s -> 40s -> max 60s) so
+  /// phones don't scan and broadcast forever on battery.
+  static Duration autoconnectDelay({
+    required int idleTicks,
+    required bool hadActivity,
+  }) {
+    if (hadActivity || idleTicks <= 0) return const Duration(seconds: 5);
+    final seconds = 5 * (1 << (idleTicks - 1).clamp(0, 4));
+    return Duration(seconds: seconds.clamp(5, 60));
+  }
+
   /// Whether this device is connected over a slow/expensive transport. A
   /// Tailscale interface with no Wi-Fi/Ethernet underneath means the mesh
   /// traffic rides mobile data.

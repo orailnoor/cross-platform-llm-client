@@ -176,4 +176,28 @@ void main() {
       expect(policy.reason, contains('mobile data'));
     });
   });
+
+  group('autoconnectDelay', () {
+    test('retries fast right after activity', () {
+      expect(MeshLogic.autoconnectDelay(idleTicks: 4, hadActivity: true),
+          const Duration(seconds: 5));
+      expect(MeshLogic.autoconnectDelay(idleTicks: 0, hadActivity: false),
+          const Duration(seconds: 5));
+    });
+
+    test('backs off while the mesh is quiet, capped at 60s', () {
+      expect(MeshLogic.autoconnectDelay(idleTicks: 1, hadActivity: false),
+          const Duration(seconds: 5));
+      expect(MeshLogic.autoconnectDelay(idleTicks: 2, hadActivity: false),
+          const Duration(seconds: 10));
+      expect(MeshLogic.autoconnectDelay(idleTicks: 3, hadActivity: false),
+          const Duration(seconds: 20));
+      expect(MeshLogic.autoconnectDelay(idleTicks: 4, hadActivity: false),
+          const Duration(seconds: 40));
+      expect(MeshLogic.autoconnectDelay(idleTicks: 5, hadActivity: false),
+          const Duration(seconds: 60));
+      expect(MeshLogic.autoconnectDelay(idleTicks: 99, hadActivity: false),
+          const Duration(seconds: 60));
+    });
+  });
 }

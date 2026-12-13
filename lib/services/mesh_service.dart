@@ -207,6 +207,8 @@ class MeshClusterService extends GetxService {
   Timer? _heartbeatTimer;
   Timer? _rebalanceTimer;
   Timer? _autoconnectTimer;
+  int _autoconnectIdle = 0;
+  bool _autoconnectActivity = false;
   final _offlineMisses = <String, int>{};
   final _busyServing = false.obs;
   DateTime? _lastRebalanceAt;
@@ -448,9 +450,36 @@ class MeshClusterService extends GetxService {
     _autoconnectTimer = null;
     unawaited(_syncDiscovery());
     if (!clusterEnabled.value || !autoconnect.value) return;
-    _autoconnectTimer = Timer.periodic(
-        const Duration(seconds: 15), (_) => unawaited(_autoconnectTick()));
-    unawaited(_autoconnectTick());
+    _scheduleAutoconnectTick();
+  }
+
+  /// One adaptive autoconnect round: fast retries after activity, backed off
+  /// while the mesh is quiet (see [MeshLogic.autoconnectDelay]).
+  void _scheduleAutoconnectTick() {
+    _autoconnectTimer?.cancel();
+    if (!clusterEnabled.value || !autoconnect.value) {
+      _autoconnectTimer = null;
+      return;
+    }
+    final delay = MeshLogic.autoconnectDelay(
+        idleTicks: _autoconnectIdle, hadActivity: _autoconnectActivity);
+    _autoconnectTimer = Timer(delay, () async {
+      await _autoconnectTick();
+      final hadActivity = _autoconnectActivity;
+      _autoconnectActivity = false;
+      _autoconnectIdle = hadActivity
+          ? 0
+          : (_autoconnectIdle >= 4 ? 4 : _autoconnectIdle + 1);
+      _scheduleAutoconnectTick();
+    });
+  }
+
+  /// Marks that a peer event happened; the next tick runs immediately-ish
+  /// and the backoff restarts.
+  void _noteAutoconnectActivity() {
+    _autoconnectActivity = true;
+    _autoconnectIdle = 0;
+    if (clusterEnabled.value && autoconnect.value) _scheduleAutoconnectTick();
   }
 
   /// Starts/stops passcode-grouped LAN discovery alongside autoconnect.
@@ -492,6 +521,7 @@ class MeshClusterService extends GetxService {
     final last = _lastDiscoveryAt[peer.id] ?? 0;
     if (!isNew && now - last < 15000) return;
     _lastDiscoveryAt[peer.id] = now;
+    _noteAutoconnectActivity();
 
     _rememberAnnounced(peer.id, peer.name, peer.controlEndpoint);
 
@@ -546,6 +576,17 @@ class MeshClusterService extends GetxService {
     if (!clusterEnabled.value || !autoconnect.value) return;
     if (_passcodeKey != null) {
       await _discovery?.announce();
+      // Broadcasts are often filtered (Wi-Fi AP isolation, multicast
+      // filtering, firewalls), so also push a unicast hello to every peer we
+      // know: a device that missed an announcement re-attaches on its own.
+      final now = DateTime.now().millisecondsSinceEpoch;
+      _lastDiscoveryAt.removeWhere((_, at) => now - at > 300000);
+      final peers = _announced.values.toList()
+        ..sort((a, b) => b.sinceMs.compareTo(a.sinceMs));
+      for (final peer in peers.take(8)) {
+        if (peer.controlEndpoint.isEmpty) continue;
+        await _announceToEndpoint(peer.controlEndpoint);
+      }
       return;
     }
     final cluster = Get.find<ClusterService>();
@@ -574,7 +615,10 @@ class MeshClusterService extends GetxService {
       }
     }
     cluster.found.removeWhere(cluster.isAdded);
-    if (joined) _rebuildNodes();
+    if (joined) {
+      _autoconnectActivity = true;
+      _rebuildNodes();
+    }
   }
 
   // ── Master selection ───────────────────────────────────────────────────
