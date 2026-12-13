@@ -870,6 +870,31 @@ class ChatController extends GetxController {
             );
           }
         }
+      } else if (inferenceMode == 'mesh') {
+        // The user picked a model hosted by another mesh device.
+        final mesh = Get.find<MeshClusterService>();
+        final settings = Get.find<SettingsController>();
+        if (imagePath != null || fileType == 'audio') {
+          rawResponse =
+              '⚠️ Attachments are not supported when chatting with a model '
+              'on another device.';
+        } else {
+          rawResponse = await mesh.generateRemoteTo(
+            nodeId: settings.meshModelNodeId.value,
+            systemMode: settings.meshModelIsSystem.value,
+            modelName: settings.meshModelName.value,
+            prompt: effectiveText,
+            systemPrompt: _effectiveSystemPrompt,
+            conversationHistory: history,
+            maxTokens: settings.maxTokens.value,
+            onToken: (token) {
+              if (generationId != _generationSerial) return;
+              streamingResponse.value += token;
+              trackThoughtTiming();
+              _scrollToBottom();
+            },
+          );
+        }
       } else if (inferenceMode == 'system') {
         final systemAi = Get.find<SystemAiService>();
         final systemAiNotifications =

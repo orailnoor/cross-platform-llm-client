@@ -7,6 +7,8 @@ import 'package:get/get.dart';
 
 import '../controllers/model_controller.dart';
 import 'download_service.dart';
+import 'storage/chunk_source.dart';
+import 'storage/multi_source_downloader.dart';
 
 class LanModelPeer {
   final String host;
@@ -310,6 +312,78 @@ class LanModelShareService extends GetxService {
     return null;
   }
 
+  /// Copies [filename] from every peer that has it at once (chunked, with
+  /// automatic failover to the remaining peers when one drops out).
+  Future<String?> downloadMulti(
+      String filename, List<LanModelPeer> peers) async {
+    if (!_isShareable(filename)) return 'Invalid model filename';
+    if (peers.isEmpty) return 'No device offers this model';
+    if (activeTransfers.containsKey(filename)) {
+      return 'This model is already being copied';
+    }
+    final transfer = LanModelTransfer(filename);
+    activeTransfers[filename] = transfer;
+    String? path;
+    try {
+      path = await _downloads.modelPath(filename);
+      var total = 0;
+      for (final peer in peers) {
+        total = await _peerSize(peer, filename);
+        if (total > 0) break;
+      }
+      if (total <= 0) return 'Could not determine the model size';
+      final sources = <ChunkSource>[
+        for (final peer in peers)
+          HttpRangeChunkSource(
+            Uri.http('${peer.host}:${peer.port}', '/models/$filename'),
+            size: total,
+            id: 'peer:${peer.host}',
+            maxConcurrency: 4,
+          ),
+      ];
+      transfer.totalBytes.value = total;
+      transfer.status.value = 'Copying from ${sources.length} device(s)…';
+      final expected = _downloads.verifiedHashFor(filename);
+      final sha = await MultiSourceDownloader().download(
+        sources: sources,
+        totalSize: total,
+        target: File(path),
+        expectedSha256: expected,
+        onProgress: (p) {
+          transfer.transferredBytes.value = p.bytesDone;
+          transfer.totalBytes.value = p.bytesTotal;
+          transfer.bytesPerSecond.value = p.bytesPerSecond;
+        },
+      );
+      await _downloads.recordVerified(filename, sha, total);
+    } catch (e) {
+      transfer.status.value = 'Copy failed';
+      return 'Could not copy model: $e';
+    } finally {
+      activeTransfers.remove(filename);
+    }
+    try {
+      Get.find<ModelController>().refreshDownloaded();
+    } catch (_) {}
+    return null;
+  }
+
+  Future<int> _peerSize(LanModelPeer peer, String filename) async {
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 5);
+    try {
+      final request = await client
+          .headUrl(Uri.http('${peer.host}:${peer.port}', '/models/$filename'));
+      final response = await request.close();
+      await response.drain<void>();
+      return response.contentLength > 0 ? response.contentLength : 0;
+    } catch (_) {
+      return 0;
+    } finally {
+      client.close(force: true);
+    }
+  }
+
   Future<void> _handleRequest(HttpRequest request) async {
     final path = request.uri.path;
     if (path == '/models') {
@@ -335,7 +409,35 @@ class LanModelShareService extends GetxService {
       }
       request.response.headers.contentType =
           ContentType('application', 'octet-stream');
-      request.response.contentLength = await file.length();
+      request.response.headers.set('Accept-Ranges', 'bytes');
+      final total = await file.length();
+      // Range support is what lets another device pull chunks of this file in
+      // parallel with other copies (multi-source download).
+      final range = _parseRange(request.headers.value(HttpHeaders.rangeHeader), total);
+      if (range != null) {
+        final (start, end) = range;
+        request.response.statusCode = HttpStatus.partialContent;
+        request.response.headers
+            .set('Content-Range', 'bytes $start-$end/$total');
+        request.response.contentLength = end - start + 1;
+        final raf = await file.open();
+        try {
+          await raf.setPosition(start);
+          var remaining = end - start + 1;
+          const block = 1 << 20;
+          while (remaining > 0) {
+            final bytes = await raf.read(remaining > block ? block : remaining);
+            if (bytes.isEmpty) break;
+            request.response.add(bytes);
+            remaining -= bytes.length;
+          }
+        } finally {
+          await raf.close();
+        }
+        await request.response.close();
+        return;
+      }
+      request.response.contentLength = total;
       await request.response.addStream(file.openRead());
       await request.response.close();
       return;
@@ -359,6 +461,36 @@ class LanModelShareService extends GetxService {
         models: models,
       ));
     } catch (_) {}
+  }
+
+  /// Parses `Range: bytes=start-end` into an inclusive (start, end) pair.
+  /// Returns null for malformed or unsatisfiable ranges (served as full file).
+  static (int, int)? parseRangeHeader(String? header, int total) =>
+      _parseRange(header, total);
+
+  static (int, int)? _parseRange(String? header, int total) {
+    if (header == null || total <= 0) return null;
+    final match = RegExp(r'^bytes=(\d*)-(\d*)$').firstMatch(header.trim());
+    if (match == null) return null;
+    final rawStart = match.group(1) ?? '';
+    final rawEnd = match.group(2) ?? '';
+    if (rawStart.isEmpty && rawEnd.isEmpty) return null;
+    int start;
+    int end;
+    if (rawStart.isEmpty) {
+      // Suffix range: last N bytes.
+      final suffix = int.tryParse(rawEnd);
+      if (suffix == null || suffix <= 0) return null;
+      start = suffix >= total ? 0 : total - suffix;
+      end = total - 1;
+    } else {
+      start = int.parse(rawStart);
+      end = rawEnd.isEmpty ? total - 1 : int.parse(rawEnd);
+    }
+    if (start < 0 || start >= total) return null;
+    if (end >= total) end = total - 1;
+    if (end < start) return null;
+    return (start, end);
   }
 
   static bool _isShareable(String filename) {

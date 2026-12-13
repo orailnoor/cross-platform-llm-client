@@ -68,12 +68,16 @@ class HttpRangeChunkSource implements ChunkSource {
   final int _size;
   final HttpClient _client;
 
+  /// Extra request headers (e.g. an Authorization token for gated files).
+  final Map<String, String> headers;
+
   HttpRangeChunkSource(
     this.uri, {
     required int size,
     String? id,
     this.maxConcurrency = 4,
     this.speedGbps,
+    this.headers = const {},
     HttpClient? client,
   })  : id = id ?? uri.toString(),
         _size = size,
@@ -85,6 +89,7 @@ class HttpRangeChunkSource implements ChunkSource {
   @override
   Future<Uint8List> read(int offset, int length) async {
     final req = await _client.getUrl(uri);
+    headers.forEach(req.headers.set);
     req.headers.set(HttpHeaders.rangeHeader, 'bytes=$offset-${offset + length - 1}');
     final resp = await req.close();
     // Accept 206 (partial) or 200 (server ignored Range → slice ourselves).

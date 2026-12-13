@@ -126,6 +126,8 @@ class _ClusterViewState extends State<ClusterView> {
               ],
               _nodesSection(context),
               const SizedBox(height: 16),
+              _hostedModelsSection(context),
+              const SizedBox(height: 16),
               _networkCard(context),
               const SizedBox(height: 16),
               _pairingSection(context),
@@ -287,6 +289,44 @@ class _ClusterViewState extends State<ClusterView> {
           ),
       ]),
     ]);
+  }
+
+  /// Every model currently served anywhere in the mesh, including the
+  /// platform system models phones and tablets offer. Visible from every
+  /// device, not just the master.
+  Widget _hostedModelsSection(BuildContext context) {
+    final t = AppTokens.of(context);
+    return Obx(() {
+      final models = mesh.hostedModels;
+      return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        SectionHeader('Hosted models (${models.length})'),
+        AppGroup(dividerIndent: 56, children: [
+          if (models.isEmpty)
+            AppRow(
+              icon: Icons.memory_rounded,
+              title: 'No models hosted right now',
+              subtitle: 'Load a model on any device in the mesh',
+            )
+          else
+            for (final m in models)
+              AppRow(
+                icon: m.isSystem
+                    ? Icons.auto_awesome_rounded
+                    : Icons.memory_rounded,
+                title: m.modelName,
+                subtitle: [
+                  m.nodeName,
+                  if (m.isLocal) 'this device',
+                  m.isSystem ? 'system model' : 'GGUF',
+                  if (m.controlEndpoint != null) m.controlEndpoint!,
+                ].join(' · '),
+                trailing: m.isLocal
+                    ? StatusDot(t.green, size: 10)
+                    : Icon(Icons.hub_rounded, size: 18, color: t.muted),
+              ),
+        ]),
+      ]);
+    });
   }
 
   Future<void> _nodeSheet(MeshNodeInfo node) async {
@@ -624,10 +664,15 @@ class _ClusterViewState extends State<ClusterView> {
   Widget _lanModelsSection(BuildContext context, LanModelShareService sharing) {
     final t = AppTokens.of(context);
     return Obx(() {
-      final remoteModels = [
-        for (final peer in sharing.peers)
-          for (final model in peer.models) (peer: peer, model: model),
-      ];
+      // One row per model, however many devices share it: they are sources
+      // for the same file, not separate downloads.
+      final byModel = <String, List<LanModelPeer>>{};
+      for (final peer in sharing.peers) {
+        for (final model in peer.models) {
+          (byModel[model] ??= []).add(peer);
+        }
+      }
+      final remoteModels = byModel.keys.toList()..sort();
       return AppCard(
         child:
             Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
@@ -645,29 +690,30 @@ class _ClusterViewState extends State<ClusterView> {
           Text(
             remoteModels.isEmpty
                 ? 'Find model files shared by another PrivateLM device on this Wi-Fi.'
-                : '${remoteModels.length} model file(s) available nearby.',
+                : '${remoteModels.length} model(s) available nearby.',
             style: t.caption,
           ),
           if (remoteModels.isNotEmpty) ...[
             const SizedBox(height: 10),
-            for (final item in remoteModels)
+            for (final model in remoteModels)
               ListTile(
                 contentPadding: EdgeInsets.zero,
                 dense: true,
-                title: Text(item.model),
-                subtitle: Text(item.peer.name),
-                trailing: sharing.activeTransfers[item.model] == null
+                title: Text(model),
+                subtitle: Text(
+                    byModel[model]!.map((p) => p.name).join(' · ')),
+                trailing: sharing.activeTransfers[model] == null
                     ? PillButton(
                         label: 'Copy',
                         primary: true,
                         onPressed: () async {
-                          final error =
-                              await sharing.download(item.peer, item.model);
+                          final error = await sharing.downloadMulti(
+                              model, byModel[model]!);
                           if (error != null) {
                             showToast('Model share failed', error,
                                 tone: ToastTone.error);
                           } else {
-                            showToast('Model copied', item.model,
+                            showToast('Model copied', model,
                                 tone: ToastTone.success);
                           }
                         },
@@ -675,7 +721,7 @@ class _ClusterViewState extends State<ClusterView> {
                     : SizedBox(
                         width: 110,
                         child: Obx(() {
-                          final transfer = sharing.activeTransfers[item.model];
+                          final transfer = sharing.activeTransfers[model];
                           if (transfer == null) return const SizedBox.shrink();
                           return Column(
                             mainAxisSize: MainAxisSize.min,

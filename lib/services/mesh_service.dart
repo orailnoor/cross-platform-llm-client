@@ -40,6 +40,8 @@ import 'dart:io'
         Platform;
 
 import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/widgets.dart'
+    show AppLifecycleState, WidgetsBinding, WidgetsBindingObserver;
 import 'package:get/get.dart';
 import 'package:uuid/uuid.dart';
 
@@ -137,7 +139,7 @@ class MeshPeerMeta {
       pairedAtMs: pairedAtMs);
 }
 
-class MeshClusterService extends GetxService {
+class MeshClusterService extends GetxService with WidgetsBindingObserver {
   final HiveService _hive = Get.find<HiveService>();
 
   static bool get isSupported => !kIsWeb && ClusterService.isSupported;
@@ -188,6 +190,11 @@ class MeshClusterService extends GetxService {
 
   bool get selfIsMaster => masterId.value == nodeId;
 
+  /// Every model hosted anywhere in the mesh right now (loaded GGUFs and
+  /// platform system models), including this device's own.
+  List<MeshHostedModel> get hostedModels =>
+      MeshLogic.hostedModels(nodes: nodes, selfId: nodeId);
+
   MeshNodeInfo? get selfNode =>
       nodes.firstWhereOrNull((n) => n.id == nodeId);
 
@@ -207,6 +214,8 @@ class MeshClusterService extends GetxService {
   Timer? _heartbeatTimer;
   Timer? _rebalanceTimer;
   Timer? _autoconnectTimer;
+  bool _ticking = false;
+  final _loggedOnce = <String>{};
   int _autoconnectIdle = 0;
   bool _autoconnectActivity = false;
   final _offlineMisses = <String, int>{};
@@ -249,6 +258,7 @@ class MeshClusterService extends GetxService {
   void onInit() {
     super.onInit();
     if (!isSupported) return;
+    WidgetsBinding.instance.addObserver(this);
     nodeId = Platform.environment['PRIVATELM_NODE_ID'] ??
         _hive.getSetting<String>('mesh_node_id') ??
         const Uuid().v4();
@@ -312,12 +322,28 @@ class MeshClusterService extends GetxService {
 
   @override
   void onClose() {
+    WidgetsBinding.instance.removeObserver(this);
     _heartbeatTimer?.cancel();
     _rebalanceTimer?.cancel();
     _autoconnectTimer?.cancel();
     _discovery?.stop();
     _controlServer?.close(force: true);
     super.onClose();
+  }
+
+  /// Phones and tablets suspend the app in the background; sockets and the
+  /// discovery socket go stale. On resume, probe, re-announce and restart
+  /// discovery right away instead of waiting for the next heartbeat.
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed || !clusterEnabled.value) return;
+    unawaited(() async {
+      await _refreshLinks();
+      await _probePeers();
+      await _announceToMaster();
+      await _syncDiscovery();
+      _rebuildNodes();
+    }());
   }
 
   // ── Enable / disable ───────────────────────────────────────────────────
@@ -658,7 +684,7 @@ class MeshClusterService extends GetxService {
       rpcEndpoint: cluster.worker.value.running
           ? '${_selfLanAddress() ?? ''}:${_workerPort()}'
           : null,
-      controlEndpoint: '127.0.0.1:$controlPort',
+      controlEndpoint: '${_selfLanAddress() ?? '127.0.0.1'}:$controlPort',
       isMaster: masterId.value == nodeId,
       modelLoaded: inference?.isModelLoaded.value ?? false,
       modelName: inference == null ||
@@ -715,8 +741,46 @@ class MeshClusterService extends GetxService {
         pairedAtMs: meta.pairedAtMs,
       ));
     }
-    nodes.assignAll([self, ...others]);
+    // The same device can be known twice: once from the paired RPC worker and
+    // once from its heartbeat/announcement (different ids, same control
+    // endpoint). Collapse those into one node instead of showing it twice.
+    final merged = <MeshNodeInfo>[];
+    final byEndpoint = <String, int>{};
+    for (final n in [self, ...others]) {
+      final endpoint = n.controlEndpoint;
+      if (endpoint != null && endpoint.isNotEmpty) {
+        final i = byEndpoint[endpoint];
+        if (i != null) {
+          merged[i] = _mergeDuplicateNode(merged[i], n);
+          continue;
+        }
+        byEndpoint[endpoint] = merged.length;
+      }
+      merged.add(n);
+    }
+    nodes.assignAll(merged);
     _updateModelHost();
+  }
+
+  /// Merges two views of the same device. The id the mesh currently follows
+  /// (master) wins; model information is combined.
+  MeshNodeInfo _mergeDuplicateNode(MeshNodeInfo a, MeshNodeInfo b) {
+    final aFollowed = a.id == masterId.value;
+    final bFollowed = b.id == masterId.value;
+    final keep = bFollowed && !aFollowed ? b : a;
+    final other = identical(keep, a) ? b : a;
+    if (!keep.modelLoaded && other.modelLoaded) {
+      keep.modelLoaded = true;
+      keep.modelName ??= other.modelName;
+      keep.modelPath ??= other.modelPath;
+    }
+    if (keep.systemModels.isEmpty && other.systemModels.isNotEmpty) {
+      keep.systemModels = other.systemModels;
+    }
+    if (keep.state != NodeState.online && other.state == NodeState.online) {
+      keep.state = NodeState.online;
+    }
+    return keep;
   }
 
   /// The node currently hosting the model (master first, any node second).
@@ -858,69 +922,33 @@ class MeshClusterService extends GetxService {
   }
 
   Future<void> _tick() async {
-    if (!clusterEnabled.value) return;
-    _refreshLinks();
-    await _probePeers();
-    if (selfIsMaster) {
-      await _announceToPeers();
+    // Never let a slow round overlap the next heartbeat: overlapping probes
+    // were a source of the mesh flapping between online and offline.
+    if (!clusterEnabled.value || _ticking) return;
+    _ticking = true;
+    try {
+      await _refreshLinks();
+      await _probePeers();
+      if (selfIsMaster) {
+        await _announceToPeers();
+      }
+      _runElection(reason: 'heartbeat');
+      await _maintainModel();
+      _rebuildNodes();
+    } finally {
+      _ticking = false;
     }
-    _runElection(reason: 'heartbeat');
-    await _maintainModel();
-    _rebuildNodes();
   }
 
-  /// Probes every paired device's RPC and control plane, tracks online /
-  /// offline and logs state changes.
+  /// Probes every paired device's RPC and control plane in parallel, tracks
+  /// online / offline and logs state changes. A device is only marked
+  /// offline after [_failoverAfterMisses] misses, so one slow answer does
+  /// not disconnect it in the UI.
   Future<void> _probePeers() async {
-    final cluster = Get.find<ClusterService>();
-    for (final node in nodes.where((n) => n.id != nodeId).toList()) {
-      final rpc = node.rpcEndpoint;
-      final info = await _fetchInfo(node.controlEndpoint);
-      final online = info != null ||
-          (rpc != null && await cluster.probeEndpoint(rpc));
-      final previous = node.state;
-      final next = online ? NodeState.online : NodeState.offline;
-      if (previous != next) {
-        node.state = next; // direct write; list refreshed in _rebuildNodes
-        nodes.refresh();
-        if (next == NodeState.online) {
-          _log('online',
-              deviceId: node.id,
-              deviceName: node.name,
-              message:
-                  '${node.name} is back online${info != null ? ' (${info['link'] ?? 'unknown link'})' : ''}');
-        } else {
-          _log('offline',
-              deviceId: node.id,
-              deviceName: node.name,
-              message: '${node.name} went offline');
-        }
-      }
-      if (info != null) {
-        final latency = info['latencyMs'];
-        if (latency is num && latency > 0) {
-          node.latencyMs = latency.toInt();
-        }
-        if (info['modelLoaded'] == true) node.modelLoaded = true;
-        if (info['modelName'] is String) node.modelName = info['modelName'];
-        if (info['modelPath'] is String) node.modelPath = info['modelPath'];
-        final systemAi = info['systemAi'];
-        if (systemAi is Map && systemAi['models'] is List) {
-          node.systemModels = [for (final m in systemAi['models'] as List) '$m'];
-        }
-        _rememberAnnounced(
-            (info['id'] as String?) ?? node.id,
-            (info['name'] as String?) ?? node.name,
-            node.controlEndpoint,
-            sinceMs: (info['sinceMs'] as num?)?.toInt());
-        if (info['isMaster'] == true &&
-            masterId.value == null) {
-          masterId.value = node.id;
-        }
-      } else {
-        node.latencyMs = null;
-      }
-      _offlineMisses[node.id] = online ? 0 : (_offlineMisses[node.id] ?? 0) + 1;
+    final peers = nodes.where((n) => n.id != nodeId).toList();
+    if (peers.isNotEmpty) {
+      await Future.wait(peers.map(_probePeer));
+      nodes.refresh();
     }
     // Measuring our own latency to the master for the UI.
     final master = nodes.firstWhereOrNull((n) => n.id == masterId.value);
@@ -931,6 +959,71 @@ class MeshClusterService extends GetxService {
       if (ok) master.latencyMs = sw.elapsedMilliseconds;
       nodes.refresh();
     }
+  }
+
+  Future<void> _probePeer(MeshNodeInfo node) async {
+    final cluster = Get.find<ClusterService>();
+    final rpc = node.rpcEndpoint;
+    final info = await _fetchInfo(node.controlEndpoint);
+    final unauthorized = info?['unauthorized'] == true;
+    if (unauthorized) {
+      _logOnce('auth-${node.id}',
+          'Passcode mismatch with ${node.name}: both devices must use the '
+          'same mesh passcode');
+    }
+    final online = info != null ||
+        (rpc != null && await cluster.probeEndpoint(rpc));
+    final previous = node.state;
+    if (online) {
+      _offlineMisses[node.id] = 0;
+      if (previous == NodeState.offline) {
+        _log('online',
+            deviceId: node.id,
+            deviceName: node.name,
+            message:
+                '${node.name} is back online${info != null ? ' (${info['link'] ?? 'unknown link'})' : ''}');
+      }
+      node.state = NodeState.online;
+    } else {
+      final misses = (_offlineMisses[node.id] ?? 0) + 1;
+      _offlineMisses[node.id] = misses;
+      if (misses >= _failoverAfterMisses && previous != NodeState.offline) {
+        node.state = NodeState.offline;
+        _log('offline',
+            deviceId: node.id,
+            deviceName: node.name,
+            message: '${node.name} went offline');
+      }
+      // Keep the last known state until the miss threshold is reached.
+      node.latencyMs = null;
+      return;
+    }
+    if (info == null || unauthorized) return;
+    final latency = info['latencyMs'];
+    if (latency is num && latency > 0) {
+      node.latencyMs = latency.toInt();
+    }
+    if (info['modelLoaded'] == true) node.modelLoaded = true;
+    if (info['modelName'] is String) node.modelName = info['modelName'];
+    if (info['modelPath'] is String) node.modelPath = info['modelPath'];
+    final systemAi = info['systemAi'];
+    if (systemAi is Map && systemAi['models'] is List) {
+      node.systemModels = [for (final m in systemAi['models'] as List) '$m'];
+    }
+    _rememberAnnounced(
+        (info['id'] as String?) ?? node.id,
+        (info['name'] as String?) ?? node.name,
+        node.controlEndpoint,
+        sinceMs: (info['sinceMs'] as num?)?.toInt());
+    if (info['isMaster'] == true && masterId.value == null) {
+      masterId.value = node.id;
+    }
+  }
+
+  /// Logs a message at most once per key (e.g. a passcode mismatch).
+  void _logOnce(String key, String message) {
+    if (!_loggedOnce.add(key)) return;
+    _log('security', message: message);
   }
 
   Future<Map<String, dynamic>?> _fetchInfo(String? endpoint) async {
@@ -944,6 +1037,11 @@ class MeshClusterService extends GetxService {
       final res = await req.close().timeout(_probeTimeout);
       final body = await res.transform(utf8.decoder).join();
       client.close(force: true);
+      // The device answered but rejected our passcode: it is reachable, just
+      // not trusted. Report that instead of treating it as offline.
+      if (res.statusCode == HttpStatus.unauthorized) {
+        return {'unauthorized': true};
+      }
       if (res.statusCode != 200) return null;
       final map = jsonDecode(body);
       return map is Map<String, dynamic>
@@ -2174,15 +2272,86 @@ class MeshClusterService extends GetxService {
     int? maxTokens,
     void Function(String token)? onToken,
   }) async {
+    final target = chatTargetEndpoint;
+    if (target == null) {
+      throw Exception('No mesh device currently hosts a model');
+    }
+    return _collectChat(
+      endpoint: target,
+      prompt: prompt,
+      systemPrompt: systemPrompt,
+      conversationHistory: conversationHistory,
+      maxTokens: maxTokens,
+      onToken: onToken,
+    );
+  }
+
+  /// Streams a prompt to one explicit node and model kind. Used when the user
+  /// picked a model from another device in the model list.
+  Future<String> generateRemoteTo({
+    required String nodeId,
+    required bool systemMode,
+    String? modelName,
+    required String prompt,
+    String? systemPrompt,
+    List<Map<String, String>>? conversationHistory,
+    int? maxTokens,
+    void Function(String token)? onToken,
+  }) async {
+    // Prefer the picked device, then any other device hosting the same model
+    // (failover when one device drops off the network).
+    final candidates = <MeshNodeInfo>[];
+    final explicit = nodes.firstWhereOrNull((n) => n.id == nodeId);
+    if (explicit != null) candidates.add(explicit);
+    if (modelName != null && modelName.isNotEmpty) {
+      for (final n in nodes) {
+        if (n.id == nodeId || !n.online || n.controlEndpoint == null) continue;
+        final hosts = systemMode
+            ? n.systemModels.contains(modelName)
+            : n.modelLoaded && n.modelName == modelName;
+        if (hosts) candidates.add(n);
+      }
+    }
+    final reachable = candidates
+        .where((n) => n.online && n.controlEndpoint != null)
+        .toList();
+    if (reachable.isEmpty) {
+      throw Exception('${_name(nodeId)} is not reachable right now');
+    }
+    Object? lastError;
+    for (final node in reachable) {
+      try {
+        return await _collectChat(
+          endpoint: node.controlEndpoint!,
+          prompt: prompt,
+          systemPrompt: systemPrompt,
+          conversationHistory: conversationHistory,
+          maxTokens: maxTokens,
+          systemMode: systemMode,
+          onToken: onToken,
+        );
+      } catch (e) {
+        lastError = e;
+      }
+    }
+    throw Exception('No device hosting $modelName answered: $lastError');
+  }
+
+  Future<String> _collectChat({
+    required String endpoint,
+    required String prompt,
+    String? systemPrompt,
+    List<Map<String, String>>? conversationHistory,
+    int? maxTokens,
+    bool systemMode = false,
+    void Function(String token)? onToken,
+  }) async {
     final buffer = StringBuffer();
     for (var attempt = 0; attempt < 2; attempt++) {
-      final target = chatTargetEndpoint;
-      if (target == null) {
-        throw Exception('No mesh device currently hosts a model');
-      }
       try {
-        await for (final chunk
-            in _streamChat(target, prompt, systemPrompt, conversationHistory, maxTokens)) {
+        await for (final chunk in _streamChat(
+            endpoint, prompt, systemPrompt, conversationHistory, maxTokens,
+            systemMode: systemMode)) {
           final decoded = _decodeChunk(chunk);
           if (decoded == null) continue;
           final token = decoded.token;
@@ -2215,7 +2384,8 @@ class MeshClusterService extends GetxService {
       String prompt,
       String? systemPrompt,
       List<Map<String, String>>? history,
-      int? maxTokens) async* {
+      int? maxTokens,
+      {bool systemMode = false}) async* {
     final client = HttpClient();
     try {
       final req = await client
@@ -2223,6 +2393,7 @@ class MeshClusterService extends GetxService {
           .timeout(_probeTimeout);
       req.headers.contentType = ContentType.json;
       final payload = utf8.encode(jsonEncode({
+        if (systemMode) 'mode': 'system',
         'prompt': prompt,
         if (systemPrompt != null) 'systemPrompt': systemPrompt,
         if (history != null)

@@ -100,6 +100,36 @@ class MeshNodeInfo {
       );
 }
 
+/// One model currently served by a mesh node: a loaded GGUF, or a platform
+/// system model (Gemini Nano, Apple Intelligence) the node offers.
+class MeshHostedModel {
+  final String nodeId;
+  final String nodeName;
+  final String modelName;
+  final bool isSystem;
+  final bool isLocal;
+  final String? controlEndpoint;
+
+  const MeshHostedModel({
+    required this.nodeId,
+    required this.nodeName,
+    required this.modelName,
+    this.isSystem = false,
+    this.isLocal = false,
+    this.controlEndpoint,
+  });
+
+  /// Stable identity for selection in the UI: one entry per model, however
+  /// many devices host it.
+  String get key => '${isSystem ? 'system' : 'gguf'}|$modelName';
+
+  @override
+  bool operator ==(Object other) => other is MeshHostedModel && other.key == key;
+
+  @override
+  int get hashCode => key.hashCode;
+}
+
 /// What the local device contributes, decided from its own link.
 class LocalPolicy {
   final Contribution contribution;
@@ -213,6 +243,43 @@ class MeshLogic {
       },
     );
     return nonMobile ?? electMaster(nodes: nodes, selfId: selfId, preferredId: preferredId);
+  }
+
+  /// Every model hosted anywhere in the mesh right now, in node order:
+  /// loaded GGUFs first, then each node's system models. Duplicates (the
+  /// same device seen twice) are collapsed by model key.
+  static List<MeshHostedModel> hostedModels({
+    required List<MeshNodeInfo> nodes,
+    required String selfId,
+  }) {
+    final out = <MeshHostedModel>[];
+    final seen = <String>{};
+    for (final n in nodes) {
+      if (n.state != NodeState.online) continue;
+      final endpoint = n.controlEndpoint;
+      if (n.modelLoaded && (n.modelName ?? '').isNotEmpty) {
+        final model = MeshHostedModel(
+          nodeId: n.id,
+          nodeName: n.name,
+          modelName: n.modelName!,
+          isLocal: n.id == selfId,
+          controlEndpoint: endpoint,
+        );
+        if (seen.add(model.key)) out.add(model);
+      }
+      for (final name in n.systemModels) {
+        final model = MeshHostedModel(
+          nodeId: n.id,
+          nodeName: n.name,
+          modelName: name,
+          isSystem: true,
+          isLocal: n.id == selfId,
+          controlEndpoint: endpoint,
+        );
+        if (seen.add(model.key)) out.add(model);
+      }
+    }
+    return out;
   }
 
   /// Nodes that should carry the model after a device disappears: every

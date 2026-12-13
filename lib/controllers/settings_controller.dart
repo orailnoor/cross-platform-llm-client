@@ -21,7 +21,14 @@ class SettingsController extends GetxController {
 
   // Observable settings
   final themeMode = ThemeMode.system.obs;
-  final inferenceMode = 'local'.obs; // 'local' or 'cloud'
+  // 'local', 'system', 'mesh', 'cloud', 't3code' or 'agentmesh'.
+  final inferenceMode = 'local'.obs;
+
+  // ─── Mesh model target ──────────────────────────
+  final meshModelNodeId = ''.obs;
+  final meshModelNodeName = ''.obs;
+  final meshModelName = ''.obs;
+  final meshModelIsSystem = false.obs;
   final cloudProvider = 'openrouter'.obs;
   final openaiKey = ''.obs;
   final anthropicKey = ''.obs;
@@ -167,6 +174,13 @@ class SettingsController extends GetxController {
     inferenceMode.value = _hive.getSetting(AppConstants.keyInferenceMode,
             defaultValue: 'local') ??
         'local';
+    meshModelNodeId.value =
+        _hive.getSetting<String>('mesh_model_node') ?? '';
+    meshModelNodeName.value =
+        _hive.getSetting<String>('mesh_model_node_name') ?? '';
+    meshModelName.value = _hive.getSetting<String>('mesh_model_name') ?? '';
+    meshModelIsSystem.value =
+        _hive.getSetting<bool>('mesh_model_system') ?? false;
     cloudProvider.value = _hive.getSetting(AppConstants.keyCloudProvider,
             defaultValue: 'openrouter') ??
         'openrouter';
@@ -367,6 +381,25 @@ class SettingsController extends GetxController {
   Future<void> setInferenceMode(String mode) async {
     inferenceMode.value = mode;
     await _hive.setSetting(AppConstants.keyInferenceMode, mode);
+  }
+
+  /// Points chat at a model hosted by another mesh device and switches the
+  /// inference mode to 'mesh'.
+  Future<void> selectMeshModel({
+    required String nodeId,
+    required String nodeName,
+    required String modelName,
+    required bool isSystem,
+  }) async {
+    meshModelNodeId.value = nodeId;
+    meshModelNodeName.value = nodeName;
+    meshModelName.value = modelName;
+    meshModelIsSystem.value = isSystem;
+    await _hive.setSetting('mesh_model_node', nodeId);
+    await _hive.setSetting('mesh_model_node_name', nodeName);
+    await _hive.setSetting('mesh_model_name', modelName);
+    await _hive.setSetting('mesh_model_system', isSystem);
+    await setInferenceMode('mesh');
   }
 
   // ─── Agent Mesh ──────────────────────────────────

@@ -17,6 +17,7 @@ import '../services/local_image_service.dart';
 import '../services/hive_service.dart';
 import '../services/t3_agent_service.dart';
 import '../services/agent_mesh_service.dart';
+import '../services/mesh_service.dart';
 import '../core/constants.dart';
 import '../ffi/sd_ffi_bindings.dart';
 import '../utils/thought_parser.dart';
@@ -271,6 +272,29 @@ class ChatView extends GetView<ChatController> {
         name: host == null ? 'Agent Mesh' : host.host,
         meta: meta,
         dot: mesh.isConnected.value ? green : orange,
+        canUnload: false,
+      );
+    }
+    if (settings.inferenceMode.value == 'mesh') {
+      final mesh = Get.isRegistered<MeshClusterService>()
+          ? Get.find<MeshClusterService>()
+          : null;
+      final online = mesh?.nodes.any((n) =>
+              n.id == settings.meshModelNodeId.value && n.online) ??
+          false;
+      return (
+        name: settings.meshModelName.value.isEmpty
+            ? 'Mesh model'
+            : pretty(settings.meshModelName.value),
+        meta: [
+          'Mesh',
+          settings.meshModelNodeName.value.isEmpty
+              ? 'another device'
+              : settings.meshModelNodeName.value,
+          if (settings.meshModelIsSystem.value) 'system model',
+          if (!online) 'offline',
+        ].join(' · '),
+        dot: online ? green : orange,
         canUnload: false,
       );
     }

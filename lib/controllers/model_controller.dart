@@ -77,9 +77,15 @@ class ModelController extends GetxController {
   ];
 
   List<AiModel> get displayedModels {
+    // One row per model: the same file can be known from several sources
+    // (catalogue, import, another device sharing it), but it is one model.
+    final unique = <String, AiModel>{};
+    for (final m in availableModels) {
+      unique.putIfAbsent(m.filename.toLowerCase(), () => m);
+    }
     // Loading a model doesn't move it: the list keeps its normal order and
     // the loaded model is marked in place.
-    final models = [...availableModels];
+    final models = unique.values.toList();
     models.sort((a, b) {
       final aDownloaded = isDownloaded(a.filename);
       final bDownloaded = isDownloaded(b.filename);
@@ -222,6 +228,18 @@ class ModelController extends GetxController {
     // Remove any imported models that are no longer downloaded
     availableModels.removeWhere(
         (model) => model.isImported && !files.contains(model.filename));
+
+    // Collapse duplicates by filename, preferring the downloaded entry.
+    final unique = <String, AiModel>{};
+    for (final m in availableModels) {
+      final key = m.filename.toLowerCase();
+      final existing = unique[key];
+      if (existing == null ||
+          (!isDownloaded(existing.filename) && isDownloaded(m.filename))) {
+        unique[key] = m;
+      }
+    }
+    availableModels.assignAll(unique.values);
 
     if (localFilter.value.isEmpty) {
       localFilter.value = defaultLocalFilter;

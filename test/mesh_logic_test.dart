@@ -8,6 +8,9 @@ MeshNodeInfo node(
   LinkType link = LinkType.wifi,
   bool modelLoaded = false,
   bool isMaster = false,
+  String? modelName,
+  List<String> systemModels = const [],
+  String? controlEndpoint,
 }) =>
     MeshNodeInfo(
       id: id,
@@ -15,6 +18,9 @@ MeshNodeInfo node(
       state: online ? NodeState.online : NodeState.offline,
       linkType: link,
       modelLoaded: modelLoaded,
+      modelName: modelName,
+      systemModels: systemModels,
+      controlEndpoint: controlEndpoint,
       isMaster: isMaster,
       sinceMs: sinceMs,
       pairedAtMs: 0,
@@ -113,6 +119,68 @@ void main() {
         MeshLogic.failoverTarget(nodes: onlyMobile, selfId: 'mobile'),
         'mobile',
       );
+    });
+  });
+
+  group('hosted models', () {
+    test('lists loaded GGUFs and system models of every online node', () {
+      final models = MeshLogic.hostedModels(
+        nodes: [
+          node('pc',
+              modelLoaded: true,
+              modelName: 'qwen.gguf',
+              controlEndpoint: '10.0.0.2:50061'),
+          node('ipad',
+              systemModels: ['Apple Intelligence'],
+              controlEndpoint: '10.0.0.3:50061'),
+          node('android',
+              systemModels: ['Gemini Nano'],
+              controlEndpoint: '10.0.0.4:50061'),
+        ],
+        selfId: 'pc',
+      );
+      expect(models.map((m) => m.modelName),
+          ['qwen.gguf', 'Apple Intelligence', 'Gemini Nano']);
+      expect(models.first.isLocal, isTrue);
+      expect(models.first.isSystem, isFalse);
+      expect(models[1].isSystem, isTrue);
+      expect(models[1].nodeName, 'ipad');
+    });
+
+    test('skips offline nodes and collapses duplicates', () {
+      final models = MeshLogic.hostedModels(
+        nodes: [
+          node('gone',
+              online: false,
+              modelLoaded: true,
+              modelName: 'x.gguf'),
+          node('ipad',
+              modelLoaded: true,
+              modelName: 'm.gguf',
+              controlEndpoint: '10.0.0.3:50061'),
+          // Same device seen a second time with another id.
+          node('ipad-duplicate',
+              modelLoaded: true,
+              modelName: 'm.gguf',
+              controlEndpoint: '10.0.0.3:50061'),
+        ],
+        selfId: 'pc',
+      );
+      expect(models.map((m) => m.modelName), ['m.gguf']);
+    });
+
+    test('a node can host a GGUF and a system model at once', () {
+      final models = MeshLogic.hostedModels(
+        nodes: [
+          node('ipad',
+              modelLoaded: true,
+              modelName: 'm.gguf',
+              systemModels: ['Apple Intelligence']),
+        ],
+        selfId: 'pc',
+      );
+      expect(models.length, 2);
+      expect(models.map((m) => m.isSystem), [false, true]);
     });
   });
 

@@ -5,6 +5,7 @@ import 'package:google_fonts/google_fonts.dart';
 import '../controllers/cloud_model_controller.dart';
 import '../controllers/model_controller.dart';
 import '../controllers/settings_controller.dart';
+import '../services/mesh_service.dart';
 import '../core/ui.dart';
 import '../models/ai_model.dart';
 import '../services/download_service.dart';
@@ -1752,6 +1753,7 @@ class ModelView extends GetView<ModelController> {
         ]),
       ),
       ..._buildSystemModels(context),
+      ..._buildMeshModels(context),
       ...group('Chat', chat),
       ...group('Vision', vision),
       ...group('Image', image),
@@ -1799,6 +1801,60 @@ class ModelView extends GetView<ModelController> {
               );
             },
           ),
+        ]);
+      }),
+    ];
+  }
+
+  /// Models hosted by other devices in the mesh (loaded GGUFs and their
+  /// platform system models). Tapping one points chat at that device.
+  List<Widget> _buildMeshModels(BuildContext context) {
+    if (!Get.isRegistered<MeshClusterService>()) return const [];
+    final mesh = Get.find<MeshClusterService>();
+    final settings = Get.find<SettingsController>();
+    return [
+      SectionHeader('Models on other devices',
+          padding: const EdgeInsets.fromLTRB(4, 14, 0, 8)),
+      Obx(() {
+        final models = mesh.hostedModels.where((m) => !m.isLocal).toList();
+        if (models.isEmpty) {
+          return AppGroup(children: [
+            AppRow(
+              icon: Icons.devices_other_rounded,
+              title: 'No models shared yet',
+              subtitle: mesh.clusterEnabled.value
+                  ? 'Waiting for devices in the mesh…'
+                  : 'Turn on the device mesh to chat across devices',
+            ),
+          ]);
+        }
+        return AppGroup(children: [
+          for (final m in models)
+            AppRow(
+              icon: m.isSystem
+                  ? Icons.auto_awesome_rounded
+                  : Icons.memory_rounded,
+              title: m.modelName,
+              subtitle:
+                  '${m.nodeName} · ${m.isSystem ? 'system model' : 'hosted model'} · mesh',
+              trailing: settings.inferenceMode.value == 'mesh' &&
+                      settings.meshModelNodeId.value == m.nodeId &&
+                      settings.meshModelName.value == m.modelName
+                  ? const Icon(Icons.check_circle_rounded,
+                      size: 20, color: Color(0xFF34C759))
+                  : null,
+              onTap: () async {
+                await settings.selectMeshModel(
+                  nodeId: m.nodeId,
+                  nodeName: m.nodeName,
+                  modelName: m.modelName,
+                  isSystem: m.isSystem,
+                );
+                showToast('Mesh model',
+                    'Chat now uses ${m.modelName} on ${m.nodeName}.',
+                    tone: ToastTone.success);
+              },
+            ),
         ]);
       }),
     ];
