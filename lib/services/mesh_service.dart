@@ -1115,8 +1115,15 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
 
   bool _mayHost(MeshNodeInfo node) {
     if (node.id == nodeId) return localPolicy.value.contributes;
-    return node.linkType != LinkType.tailscaleMobile &&
-        node.linkType != LinkType.cellular;
+    if (node.linkType == LinkType.tailscaleMobile ||
+        node.linkType == LinkType.cellular) {
+      return false;
+    }
+    // A device that offers no worker, model or system model cannot host the
+    // model. Letting it be master only produces takeovers and churn.
+    return node.rpcEndpoint != null ||
+        node.modelLoaded ||
+        node.systemModels.isNotEmpty;
   }
 
   /// Master-side maintenance: keep the model healthy across device changes.
@@ -1303,6 +1310,29 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
     var hasWifi = false, hasEthernet = false, hasTailscale = false,
         hasCellular = false;
     String? lanAddress;
+    var bestScore = -1000;
+    // Pick the address other devices can actually reach: a real private LAN
+    // address beats VPN/tunnel interfaces (wg, tun, zt, 192.0.0.x …).
+    void consider(String name, String? addr) {
+      if (addr == null) return;
+      var score = 0;
+      if (_isPrivateIPv4(addr)) score += 10;
+      if (name.startsWith('wlan') || name.startsWith('wl') ||
+          (name == 'en0' && Platform.isIOS)) {
+        score += 3;
+      } else if (name.startsWith('eth') ||
+          name.startsWith('en') ||
+          name.startsWith('enp') ||
+          name.startsWith('usb')) {
+        score += 2;
+      }
+      if (_isVpnInterface(name) || addr.startsWith('100.')) score -= 20;
+      if (score > bestScore) {
+        bestScore = score;
+        lanAddress = addr;
+      }
+    }
+
     try {
       final interfaces =
           await NetworkInterface.list(type: InternetAddressType.IPv4);
@@ -1314,27 +1344,28 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
             name.startsWith('ts') ||
             (addr?.startsWith('100.') ?? false)) {
           hasTailscale = true;
+          consider(name, addr);
           continue;
         }
         if (name.startsWith('wlan') ||
             name.startsWith('wl') ||
             name.startsWith('en0') && Platform.isIOS) {
           hasWifi = true;
-          lanAddress ??= addr;
+          consider(name, addr);
         } else if (name.startsWith('eth') ||
             name.startsWith('en') ||
             name.startsWith('enp') ||
             name.startsWith('usb')) {
           hasEthernet = true;
-          lanAddress ??= addr;
+          consider(name, addr);
         } else if (name.startsWith('rmnet') ||
             name.startsWith('ccmni') ||
             name.startsWith('pdp') ||
             name.startsWith('wwan')) {
           hasCellular = true;
         } else {
-          // Unknown interface (e.g. VPN bridges) — treat as LAN.
-          lanAddress ??= addr;
+          // Unknown interface (e.g. VPN bridges) — only used as a fallback.
+          consider(name, addr);
         }
       }
     } catch (_) {}
@@ -1369,6 +1400,29 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
       cluster.wifiAddress.value = lanAddress;
     }
     unawaited(_applyLocalPolicy());
+  }
+
+  /// RFC 1918 address (10/8, 172.16/12, 192.168/16): reachable on a home LAN.
+  static bool _isPrivateIPv4(String addr) {
+    final parts = addr.split('.');
+    if (parts.length != 4) return false;
+    final a = int.tryParse(parts[0]);
+    final b = int.tryParse(parts[1]);
+    if (a == null || b == null) return false;
+    return a == 10 ||
+        (a == 192 && b == 168) ||
+        (a == 172 && b >= 16 && b <= 31);
+  }
+
+  static bool _isVpnInterface(String name) {
+    final n = name.toLowerCase();
+    return n.startsWith('wg') ||
+        n.startsWith('tun') ||
+        n.startsWith('tap') ||
+        n.startsWith('zt') ||
+        n.contains('tailscale') ||
+        n.contains('zerotier') ||
+        n.contains('vpn');
   }
 
   LinkType _classifyPeerLink(String host) {
