@@ -96,6 +96,10 @@ static std::atomic<int> g_n_batch{512};
 static std::vector<llama_token> g_seq_tokens;
 static std::mutex g_seq_mutex;
 static std::atomic<int> g_prefix_reuse{1};
+// Set when the conversation is reset mid-generation: the running generation
+// keeps appending to g_seq_tokens, so the next generation must clear fully
+// instead of trusting the leftover suffix as a reusable prefix.
+static std::atomic<bool> g_force_clear{false};
 
 // Load-time tuning overrides (0 / negative = llama.cpp default). The Dart
 // side passes measured values; every field is optional.
@@ -420,8 +424,10 @@ static void background_load(std::string model_path, int n_ctx, int n_threads,
         ? (uint32_t)cfg.n_batch
         : (cparams.n_ctx < 2048 ? cparams.n_ctx : 2048);
     cparams.n_ubatch = cfg.n_ubatch > 0 ? (uint32_t)cfg.n_ubatch : 512;
-    if (cparams.n_ubatch > cparams.n_batch) cparams.n_ubatch = cparams.n_batch;
+    // Minimum first, then the n_batch clamp: the other order could leave
+    // n_ubatch > n_batch when a user sets a tiny tps_n_batch.
     if (cparams.n_ubatch < 32) cparams.n_ubatch = 32;
+    if (cparams.n_ubatch > cparams.n_batch) cparams.n_ubatch = cparams.n_batch;
     cparams.n_threads =
         n_threads > 0 ? n_threads : (int)std::thread::hardware_concurrency() / 2;
     cparams.n_threads_batch =
@@ -544,11 +550,14 @@ static void background_generate(std::vector<std::string> roles,
     // Reuse the KV cache when the new prompt extends the previous one (the
     // usual chat case: history + assistant reply + new user message). Only
     // the suffix is prefilled; on any doubt the cache is cleared as before.
+    // A chat switch may have happened while the previous generation ran, so
+    // honour its force-clear before trusting the stored token sequence.
+    const bool force_clear = g_force_clear.exchange(false);
     const int n_ctx = (int)llama_n_ctx(g_ctx);
     int keep = 0;
     {
         std::lock_guard<std::mutex> lock(g_seq_mutex);
-        if (g_prefix_reuse && !g_seq_tokens.empty() &&
+        if (!force_clear && g_prefix_reuse && !g_seq_tokens.empty() &&
             (int)tokens.size() < n_ctx) {
             size_t common = 0;
             const size_t max_common =
@@ -602,7 +611,10 @@ static void background_generate(std::vector<std::string> roles,
         llama_batch batch =
             llama_batch_get_one(pending.data(), (int32_t)pending.size());
         if (llama_decode(g_ctx, batch) != 0) {
-            g_seq_tokens.clear();
+            {
+                std::lock_guard<std::mutex> lock(g_seq_mutex);
+                g_seq_tokens.clear();
+            }
             set_gen_error("Decode failed: context full");
             llama_sampler_free(smpl);
             g_gen_state = 3;
@@ -661,14 +673,18 @@ void plm_set_prefix_reuse(int enabled) { g_prefix_reuse = enabled != 0; }
 
 // Drops the cached KV state (e.g. when the user switches chat sessions).
 void plm_reset_conversation() {
+    std::lock_guard<std::mutex> engine_lock(g_engine_mutex);
+    // Never touch the cache under a running generation: it keeps appending
+    // to g_seq_tokens, so clearing now would leave only its suffix behind
+    // and the next request would mistake it for a prefix from position 0.
+    if (g_generating) {
+        g_force_clear = true;
+        return;
+    }
     {
         std::lock_guard<std::mutex> lock(g_seq_mutex);
         g_seq_tokens.clear();
     }
-    std::lock_guard<std::mutex> engine_lock(g_engine_mutex);
-    // Never clear the cache under a running decode; the next generation
-    // clears it anyway because the prefix bookkeeping is empty.
-    if (g_generating) return;
     if (g_ctx) llama_memory_clear(llama_get_memory(g_ctx), true);
 }
 
@@ -988,6 +1004,7 @@ void plm_free() {
         std::lock_guard<std::mutex> lock(g_seq_mutex);
         g_seq_tokens.clear();
     }
+    g_force_clear = false;
     if (g_ctx) llama_free(g_ctx);
     if (g_model) llama_model_free(g_model);
     g_ctx = nullptr;
