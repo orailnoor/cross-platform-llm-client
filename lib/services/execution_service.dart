@@ -79,7 +79,7 @@ class ExecutionService extends GetxService {
       final prefix =
           RegExp(r'^WEB:\s*js\b', caseSensitive: false).firstMatch(trimmed);
       if (prefix != null) {
-        argument = _stripCodeFence(trimmed.substring(prefix.end).trim());
+        argument = _extractJsCode(trimmed.substring(prefix.end).trim());
       }
     } else if (action == 'open') {
       // Keep the whole argument: app names may contain spaces
@@ -109,7 +109,7 @@ class ExecutionService extends GetxService {
   /// Used for `APP: save <name>` followed by the app's HTML document.
   String? extractHtmlBlock(String rawOutput) {
     final htmlFence =
-        RegExp(r'```html[ \t]*\r?\n([\s\S]*?)```', caseSensitive: false)
+        RegExp(r'```html[ \t]*\r?\n?([\s\S]*?)```', caseSensitive: false)
             .firstMatch(rawOutput);
     final match = htmlFence ??
         RegExp(r'```[ \t]*\r?\n([\s\S]*?)```').firstMatch(rawOutput);
@@ -128,17 +128,36 @@ class ExecutionService extends GetxService {
     return value;
   }
 
-  /// Models often wrap JS in a markdown fence even after `WEB: js`. Drop the
-  /// fence lines so the code still runs.
-  static String _stripCodeFence(String code) {
+  /// Models often wrap JS in a markdown fence even after `WEB: js`. A fenced
+  /// block contributes exactly its body; an unfenced answer stops at the
+  /// first blank line or the next directive, so trailing prose is never
+  /// executed as code.
+  static String _extractJsCode(String code) {
     final trimmed = code.trim();
-    if (!trimmed.startsWith('```')) return trimmed;
-    final lines = trimmed.split('\n');
-    if (lines.length < 2) return trimmed;
-    final hasClosing = lines.last.trim().startsWith('```');
-    final body = lines.sublist(1, hasClosing ? lines.length - 1 : lines.length);
+    final fenced = RegExp(r'^```[^\r\n]*\r?\n([\s\S]*?)(?:\r?\n[ \t]*```|$)')
+        .firstMatch(trimmed);
+    if (fenced != null) {
+      var body = fenced.group(1)!.trim();
+      if (body.endsWith('```')) {
+        body = body.substring(0, body.length - 3).trim();
+      }
+      return body;
+    }
+    // One-line fence: ```code```
+    final inline = RegExp(r'^```([\s\S]*?)```$').firstMatch(trimmed);
+    if (inline != null) return inline.group(1)!.trim();
+    final body = <String>[];
+    for (final line in trimmed.split('\n')) {
+      final text = line.trim();
+      if (text.isEmpty) break;
+      if (_directivePattern.hasMatch(text)) break;
+      body.add(line);
+    }
     return body.join('\n').trim();
   }
+
+  static final RegExp _directivePattern =
+      RegExp(r'^(CMD|WEB|APP|MSG):', caseSensitive: false);
 
   static final RegExp _urlPattern = RegExp(r'https?://[^\s<>"\)\]]+');
 
@@ -161,10 +180,17 @@ class ExecutionService extends GetxService {
     int max = AppConstants.agentMaxToolOutputChars,
   }) {
     if (output.length <= max) return output;
-    final omitted = output.length - max;
-    return '${output.substring(0, max)}\n\n'
+    var cut = max;
+    // Never split a UTF-16 surrogate pair (emoji, rare CJK): back off one
+    // code unit so the text stays valid.
+    if (cut > 0 && _isHighSurrogate(output.codeUnitAt(cut - 1))) cut--;
+    final omitted = output.length - cut;
+    return '${output.substring(0, cut)}\n\n'
         '[... output truncated: $omitted more characters ...]';
   }
+
+  static bool _isHighSurrogate(int codeUnit) =>
+      codeUnit >= 0xD800 && codeUnit <= 0xDBFF;
 
   /// Validate that a command looks like a real shell command,
   /// not hallucinated garbage from the model.

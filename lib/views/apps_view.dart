@@ -183,7 +183,7 @@ class _AppsViewState extends State<AppsView> {
                 selected: _controller.codeMode.value,
                 onChanged: (code) {
                   _controller.codeMode.value = code;
-                  if (code) {
+                  if (code && _controller.loadedDraftName != current.name) {
                     _controller.loadDraft(current);
                   }
                 },

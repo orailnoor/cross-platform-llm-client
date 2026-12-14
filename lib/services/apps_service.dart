@@ -132,7 +132,10 @@ class AppsService extends GetxService {
   }
 
   /// Creates or overwrites an app. Returns null on success, else a message.
-  Future<String?> save(String name, String html) async {
+  /// With [overwrite] false an existing app is left untouched (the "New app"
+  /// flow); the artifact preview keeps overwriting by default.
+  Future<String?> save(String name, String html,
+      {bool overwrite = true}) async {
     final normalized = normalizeName(name);
     if (!isValidName(normalized)) {
       return 'Invalid app name. Use letters, digits, spaces, "-", "_" or "." '
@@ -142,6 +145,10 @@ class AppsService extends GetxService {
     try {
       final root = await _appsDirectory();
       final dir = Directory('${root.path}/$normalized');
+      if (!overwrite && dir.existsSync()) {
+        return 'An app named "$normalized" already exists. Pick another name '
+            'or edit the existing app.';
+      }
       if (!dir.existsSync()) await dir.create(recursive: true);
       await File('${dir.path}/index.html').writeAsString(html, flush: true);
       await load();

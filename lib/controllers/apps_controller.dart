@@ -16,6 +16,13 @@ class AppsController extends GetxController {
   final editorController = TextEditingController();
   final editorFocus = FocusNode();
 
+  /// The app whose HTML the editor currently holds (null: nothing loaded).
+  /// Entering code mode only reloads from disk when this is not the selected
+  /// app, so unsaved edits survive a Preview/Code toggle.
+  String? loadedDraftName;
+
+  int _draftLoad = 0;
+
   @override
   void onInit() {
     super.onInit();
@@ -44,12 +51,21 @@ class AppsController extends GetxController {
   }
 
   Future<void> loadDraft(AppEntry app) async {
-    editorController.text = await service.read(app.name) ?? '';
+    final request = ++_draftLoad;
+    final html = await service.read(app.name) ?? '';
+    // A slower read for an older selection must not overwrite a newer one.
+    if (request != _draftLoad) return;
+    loadedDraftName = app.name;
+    editorController.text = html;
   }
 
   Future<void> createApp(String name) async {
     final normalized = AppsService.normalizeName(name);
-    final error = await service.save(normalized, _starterHtml(normalized));
+    final error = await service.save(
+      normalized,
+      _starterHtml(normalized),
+      overwrite: false,
+    );
     if (error != null) {
       _error(error);
       return;
@@ -92,6 +108,7 @@ class AppsController extends GetxController {
       return;
     }
     selected.value = null;
+    loadedDraftName = null;
     editorController.clear();
     showToast('App deleted', '"${app.name}" was removed.',
         tone: ToastTone.success);

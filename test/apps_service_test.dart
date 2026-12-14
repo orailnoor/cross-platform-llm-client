@@ -79,5 +79,15 @@ void main() {
       final one = service.byName('One')!;
       expect(await service.rename(one, 'Two'), isNotNull);
     });
+
+    test('save refuses to overwrite when asked', () async {
+      expect(await service.save('Demo', '<p>first</p>'), isNull);
+      expect(await service.save('Demo', '<p>second</p>', overwrite: false),
+          isNotNull);
+      expect(await service.read('Demo'), contains('first'));
+      // The default keeps the artifact "Save as app" overwrite behaviour.
+      expect(await service.save('Demo', '<p>second</p>'), isNull);
+      expect(await service.read('Demo'), contains('second'));
+    });
   });
 }

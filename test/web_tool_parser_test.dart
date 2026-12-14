@@ -53,6 +53,34 @@ void main() {
       expect(step?.argument, 'document.title');
     });
 
+    test('takes exactly the fenced body, not the prose after it', () {
+      final step = service.extractWebDirective(
+        'WEB: js\n```js\ndocument.title = "x";\n```\nDone: the title is set.',
+      );
+      expect(step?.argument, 'document.title = "x";');
+    });
+
+    test('drops an unmatched closing fence and trailing prose', () {
+      final step = service.extractWebDirective(
+        'WEB: js\n```\nlocalStorage.clear();\n```\nThat cleared storage.',
+      );
+      expect(step?.argument, 'localStorage.clear();');
+    });
+
+    test('stops unfenced code at a blank line', () {
+      final step = service.extractWebDirective(
+        'WEB: js\nconst a = 1;\nconsole.log(a);\n\nThis prints a.',
+      );
+      expect(step?.argument, 'const a = 1;\nconsole.log(a);');
+    });
+
+    test('stops unfenced code at the next directive', () {
+      final step = service.extractWebDirective(
+        'WEB: js\nconsole.log(1);\nWEB: console',
+      );
+      expect(step?.argument, 'console.log(1);');
+    });
+
     test('strips angle brackets around an open target', () {
       expect(
         service
@@ -108,6 +136,11 @@ void main() {
       expect(service.extractHtmlBlock(reply), '<p>hello</p>');
     });
 
+    test('accepts an html fence without a newline after the tag', () {
+      const reply = 'APP: save Demo\n```html<!doctype html><h1>Hi</h1>```';
+      expect(service.extractHtmlBlock(reply), '<!doctype html><h1>Hi</h1>');
+    });
+
     test('returns null without a block', () {
       expect(service.extractHtmlBlock('APP: save Demo'), isNull);
       expect(service.extractHtmlBlock('```\n```'), isNull);
@@ -141,6 +174,14 @@ void main() {
       final truncated = ExecutionService.truncateOutput(output, max: 100);
       expect(truncated, startsWith('x' * 100));
       expect(truncated, contains('20 more characters'));
+    });
+
+    test('never splits a surrogate pair', () {
+      final output = '${'x' * 99}😀tail';
+      final truncated = ExecutionService.truncateOutput(output, max: 100);
+      expect(truncated, startsWith('${'x' * 99}\n\n'));
+      expect(truncated, isNot(contains('\uD83D')));
+      expect(truncated, contains('6 more characters'));
     });
   });
 }
