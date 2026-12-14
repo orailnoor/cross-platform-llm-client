@@ -227,8 +227,10 @@ class TpsOptimizerService extends GetxService {
 
     final cluster = _cluster;
     // Never override a thread count the user picked in the cluster view.
+    // Thread tuning is opt-in (default off): silently lowering the CPU
+    // allocation is not what users expect from an "optimizer".
     final threadsAuto =
-        _hive.getSetting<bool>(AppConstants.keyTpsThreadsAuto) ?? true;
+        _hive.getSetting<bool>(AppConstants.keyTpsThreadsAuto) ?? false;
     if (cluster != null && profile.threads > 0 && threadsAuto) {
       cluster.setCpuThreads(profile.threads);
     }
