@@ -91,6 +91,25 @@ static void (*g_token_cb)(const char *) = nullptr;
 // Batch size chosen at load time, reused by the generation loop.
 static std::atomic<int> g_n_batch{512};
 
+// Tokens currently stored in the KV cache of sequence 0 (prompt + generated).
+// A following request that shares a prefix with it only prefills the suffix.
+static std::vector<llama_token> g_seq_tokens;
+static std::mutex g_seq_mutex;
+static std::atomic<int> g_prefix_reuse{1};
+
+// Load-time tuning overrides (0 / negative = llama.cpp default). The Dart
+// side passes measured values; every field is optional.
+struct PlmLoadConfig {
+    int n_batch = 0;
+    int n_ubatch = 0;
+    int n_threads_batch = 0;
+    int flash_attn = -1; // -1 auto, 0 off, 1 on
+    int type_k = 0;      // ggml_type, 0 = F16
+    int type_v = 0;
+    int use_mmap = -1;   // -1 auto, 0 no, 1 yes
+    int use_mlock = 0;
+};
+
 // When set, llama.cpp logs below warnings are dropped.
 static std::atomic<bool> g_quiet{true};
 
@@ -296,7 +315,7 @@ static bool load_progress_cb(float progress, void * /*user*/) {
 }
 
 static void background_load(std::string model_path, int n_ctx, int n_threads,
-                            int n_gpu_layers) {
+                            int n_gpu_layers, PlmLoadConfig cfg) {
     g_load_state = 1;
     g_load_progress = 0.0f;
 
@@ -304,6 +323,12 @@ static void background_load(std::string model_path, int n_ctx, int n_threads,
     params.n_gpu_layers = n_gpu_layers;
     params.progress_callback = load_progress_cb;
     params.progress_callback_user_data = nullptr;
+    if (cfg.use_mmap == 0) {
+        params.load_mode = cfg.use_mlock ? LLAMA_LOAD_MODE_MLOCK
+                                        : LLAMA_LOAD_MODE_NONE;
+    } else if (cfg.use_mlock) {
+        params.load_mode = LLAMA_LOAD_MODE_MMAP_MLOCK;
+    }
 
     std::vector<ggml_backend_dev_t> cluster_devices;
     std::vector<float> tensor_split;
@@ -391,11 +416,26 @@ static void background_load(std::string model_path, int n_ctx, int n_threads,
 
     auto cparams = llama_context_default_params();
     cparams.n_ctx = n_ctx > 0 ? (uint32_t)n_ctx : 4096;
-    cparams.n_batch = cparams.n_ctx < 2048 ? cparams.n_ctx : 2048;
-    cparams.n_ubatch = 512;
+    cparams.n_batch = cfg.n_batch > 0
+        ? (uint32_t)cfg.n_batch
+        : (cparams.n_ctx < 2048 ? cparams.n_ctx : 2048);
+    cparams.n_ubatch = cfg.n_ubatch > 0 ? (uint32_t)cfg.n_ubatch : 512;
+    if (cparams.n_ubatch > cparams.n_batch) cparams.n_ubatch = cparams.n_batch;
+    if (cparams.n_ubatch < 32) cparams.n_ubatch = 32;
     cparams.n_threads =
         n_threads > 0 ? n_threads : (int)std::thread::hardware_concurrency() / 2;
-    cparams.n_threads_batch = cparams.n_threads;
+    cparams.n_threads_batch =
+        cfg.n_threads_batch > 0 ? cfg.n_threads_batch : cparams.n_threads;
+    cparams.flash_attn_type = cfg.flash_attn < 0
+        ? LLAMA_FLASH_ATTN_TYPE_AUTO
+        : (cfg.flash_attn ? LLAMA_FLASH_ATTN_TYPE_ENABLED
+                          : LLAMA_FLASH_ATTN_TYPE_DISABLED);
+    cparams.type_k = cfg.type_k > 0 ? (ggml_type)cfg.type_k : GGML_TYPE_F16;
+    cparams.type_v = cfg.type_v > 0 ? (ggml_type)cfg.type_v : GGML_TYPE_F16;
+    if (cparams.type_k != GGML_TYPE_F16 || cparams.type_v != GGML_TYPE_F16) {
+        // llama.cpp only supports a quantized KV cache with flash attention.
+        cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    }
     cparams.no_perf = false;
     g_n_batch = (int)cparams.n_batch;
 
@@ -412,13 +452,17 @@ static void background_load(std::string model_path, int n_ctx, int n_threads,
 
     g_ctx = ctx;
     g_model = model;
+    {
+        std::lock_guard<std::mutex> lock(g_seq_mutex);
+        g_seq_tokens.clear();
+    }
     g_load_progress = 1.0f;
     g_load_state = 2;
 }
 
 static void load_launch(std::string model_path, int n_ctx, int n_threads,
-                        int n_gpu_layers) {
-    background_load(std::move(model_path), n_ctx, n_threads, n_gpu_layers);
+                        int n_gpu_layers, PlmLoadConfig cfg) {
+    background_load(std::move(model_path), n_ctx, n_threads, n_gpu_layers, cfg);
 }
 
 // ── Generation worker ───────────────────────────────────────────────────────
@@ -432,8 +476,19 @@ static int decode_all(const std::vector<llama_token> &tokens) {
         llama_batch batch = llama_batch_get_one(
             (llama_token *)(tokens.data() + pos), (int32_t)take);
         if (llama_decode(g_ctx, batch) != 0) {
+            // The KV cache may hold a partial batch now: never trust the
+            // prefix bookkeeping again until the next clean prefill.
+            {
+                std::lock_guard<std::mutex> lock(g_seq_mutex);
+                g_seq_tokens.clear();
+            }
             set_gen_error("Decode failed: context full");
             return -1;
+        }
+        {
+            std::lock_guard<std::mutex> lock(g_seq_mutex);
+            g_seq_tokens.insert(g_seq_tokens.end(), tokens.begin() + pos,
+                                tokens.begin() + pos + take);
         }
         pos += take;
     }
@@ -486,12 +541,40 @@ static void background_generate(std::vector<std::string> roles,
         return;
     }
 
-    // Fresh KV state for every generation (stateless per-request, matching
-    // how the app treats the GGUF runtime).
-    llama_memory_clear(llama_get_memory(g_ctx), true);
+    // Reuse the KV cache when the new prompt extends the previous one (the
+    // usual chat case: history + assistant reply + new user message). Only
+    // the suffix is prefilled; on any doubt the cache is cleared as before.
+    const int n_ctx = (int)llama_n_ctx(g_ctx);
+    int keep = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_seq_mutex);
+        if (g_prefix_reuse && !g_seq_tokens.empty() &&
+            (int)tokens.size() < n_ctx) {
+            size_t common = 0;
+            const size_t max_common =
+                std::min(g_seq_tokens.size(), tokens.size());
+            while (common < max_common &&
+                   g_seq_tokens[common] == tokens[common]) {
+                common++;
+            }
+            // The last prompt token stays pending for the first sample.
+            if (common >= tokens.size()) common = tokens.size() - 1;
+            if (common >= 8) keep = (int)common;
+        }
+        if (keep > 0 &&
+            !llama_memory_seq_rm(llama_get_memory(g_ctx), 0, keep, -1)) {
+            keep = 0;
+        }
+        if (keep == 0) {
+            llama_memory_clear(llama_get_memory(g_ctx), true);
+            g_seq_tokens.clear();
+        } else {
+            g_seq_tokens.resize(keep);
+        }
+    }
 
     // Prefill. The final token is decoded together with the first sample.
-    std::vector<llama_token> prefill(tokens.begin(), tokens.end() - 1);
+    std::vector<llama_token> prefill(tokens.begin() + keep, tokens.end() - 1);
     if (decode_all(prefill) != 0) {
         g_gen_state = 3;
         return;
@@ -519,10 +602,16 @@ static void background_generate(std::vector<std::string> roles,
         llama_batch batch =
             llama_batch_get_one(pending.data(), (int32_t)pending.size());
         if (llama_decode(g_ctx, batch) != 0) {
+            g_seq_tokens.clear();
             set_gen_error("Decode failed: context full");
             llama_sampler_free(smpl);
             g_gen_state = 3;
             return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(g_seq_mutex);
+            g_seq_tokens.insert(g_seq_tokens.end(), pending.begin(),
+                                pending.end());
         }
 
         llama_token id = llama_sampler_sample(smpl, g_ctx, -1);
@@ -564,6 +653,23 @@ const char *plm_last_error() { return g_last_error.c_str(); }
 void plm_set_quiet(int quiet) {
     g_quiet = quiet != 0;
     llama_log_set(bridge_log, nullptr);
+}
+
+// KV prefix reuse between chat turns (default on). Disabling it makes every
+// request prefill its whole prompt, like the old stateless behaviour.
+void plm_set_prefix_reuse(int enabled) { g_prefix_reuse = enabled != 0; }
+
+// Drops the cached KV state (e.g. when the user switches chat sessions).
+void plm_reset_conversation() {
+    {
+        std::lock_guard<std::mutex> lock(g_seq_mutex);
+        g_seq_tokens.clear();
+    }
+    std::lock_guard<std::mutex> engine_lock(g_engine_mutex);
+    // Never clear the cache under a running decode; the next generation
+    // clears it anyway because the prefix bookkeeping is empty.
+    if (g_generating) return;
+    if (g_ctx) llama_memory_clear(llama_get_memory(g_ctx), true);
 }
 
 void plm_set_cluster(const char **endpoints, const float *weights, int count,
@@ -694,11 +800,24 @@ int plm_gpu_is_igpu(int index) {
                : 0;
 }
 
-// Starts an async model load. Returns 0 on success (poll plm_load_state),
-// -1 if something is already loading or loaded.
-int plm_load_start(const char *model_path, const char * /*mmproj_path*/,
-                   int n_ctx, int n_threads, int n_gpu_layers,
-                   void (*progress_cb)(float)) {
+// Maps a llama.cpp KV cache type name ("f16", "q8_0", "q4_0", …) to the
+// ggml_type value the load call expects. Returns 0 for unknown names.
+int plm_kv_type_from_name(const char *name) {
+    if (!name || !*name) return 0;
+    std::string s(name);
+    if (s == "f16") return GGML_TYPE_F16;
+    if (s == "bf16") return GGML_TYPE_BF16;
+    if (s == "q8_0") return GGML_TYPE_Q8_0;
+    if (s == "q5_1") return GGML_TYPE_Q5_1;
+    if (s == "q5_0") return GGML_TYPE_Q5_0;
+    if (s == "q4_1") return GGML_TYPE_Q4_1;
+    if (s == "q4_0") return GGML_TYPE_Q4_0;
+    return 0;
+}
+
+static int load_start_impl(const char *model_path, int n_ctx, int n_threads,
+                           int n_gpu_layers, PlmLoadConfig cfg,
+                           void (*progress_cb)(float)) {
     std::lock_guard<std::mutex> engine_lock(g_engine_mutex);
     if (g_model) {
         set_error("A model is already loaded");
@@ -722,9 +841,36 @@ int plm_load_start(const char *model_path, const char * /*mmproj_path*/,
         g_load_error.clear();
     }
     std::thread(load_launch, std::string(model_path), n_ctx, n_threads,
-                n_gpu_layers)
+                n_gpu_layers, cfg)
         .detach();
     return 0;
+}
+
+int plm_load_start(const char *model_path, const char * /*mmproj_path*/,
+                   int n_ctx, int n_threads, int n_gpu_layers,
+                   void (*progress_cb)(float)) {
+    return load_start_impl(model_path, n_ctx, n_threads, n_gpu_layers,
+                           PlmLoadConfig{}, progress_cb);
+}
+
+// Extended load: every knob is optional (0 / -1 = llama.cpp default). The
+// Dart side passes measured values (see LinuxLlamaEngine.loadModel).
+int plm_load_start_ex(const char *model_path, int n_ctx, int n_threads,
+                      int n_threads_batch, int n_gpu_layers, int n_batch,
+                      int n_ubatch, int flash_attn, int type_k, int type_v,
+                      int use_mmap, int use_mlock,
+                      void (*progress_cb)(float)) {
+    PlmLoadConfig cfg;
+    cfg.n_batch = n_batch;
+    cfg.n_ubatch = n_ubatch;
+    cfg.n_threads_batch = n_threads_batch;
+    cfg.flash_attn = flash_attn;
+    cfg.type_k = type_k;
+    cfg.type_v = type_v;
+    cfg.use_mmap = use_mmap;
+    cfg.use_mlock = use_mlock;
+    return load_start_impl(model_path, n_ctx, n_threads, n_gpu_layers, cfg,
+                           progress_cb);
 }
 
 // 0 = idle, 1 = running, 2 = success, 3 = failed
@@ -838,6 +984,10 @@ void plm_free() {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     g_tmpls.reset();
+    {
+        std::lock_guard<std::mutex> lock(g_seq_mutex);
+        g_seq_tokens.clear();
+    }
     if (g_ctx) llama_free(g_ctx);
     if (g_model) llama_model_free(g_model);
     g_ctx = nullptr;

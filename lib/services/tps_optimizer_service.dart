@@ -82,6 +82,24 @@ class TpsOptimizerService extends GetxService {
     return 9;
   }
 
+  /// Threads the native bridge should use for decode and batch work.
+  /// Desktops take the measured sweet spot above; phones return 0 so the
+  /// native plugin keeps its big-core choice.
+  static int threadsForDevice(int logicalCores, {required bool desktop}) {
+    if (!desktop) return 0;
+    return desktopThreadsFor(logicalCores);
+  }
+
+  /// Physical batch size (llama.cpp `n_ubatch`) for the native bridge.
+  /// Measured on the i5-8350U: 128–512 are within noise for decode and 1024
+  /// is slower; a smaller ubatch shrinks the compute buffer, which matters
+  /// on memory-tight phones. Unknown RAM (0) keeps the 512 default.
+  static int ubatchForDevice({required int availableRamMb}) {
+    if (availableRamMb > 0 && availableRamMb < 2048) return 128;
+    if (availableRamMb > 0 && availableRamMb < 4096) return 256;
+    return 512;
+  }
+
   final HiveService _hive = Get.find<HiveService>();
   final DeviceInfoService _device = Get.find<DeviceInfoService>();
   final InferenceService _inference = Get.find<InferenceService>();

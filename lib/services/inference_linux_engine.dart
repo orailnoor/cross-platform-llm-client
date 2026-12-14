@@ -46,6 +46,22 @@ typedef _GpuSelectionC = Void Function(Pointer<Int32>, Int32);
 typedef _ProgressNative = Void Function(Float);
 typedef _LoadStartC = Int32 Function(Pointer<ffi.Utf8>, Pointer<ffi.Utf8>,
     Int32, Int32, Int32, Pointer<NativeFunction<_ProgressNative>>);
+typedef _LoadStartExC = Int32 Function(
+    Pointer<ffi.Utf8>, // model path
+    Int32, // n_ctx
+    Int32, // threads
+    Int32, // threads_batch
+    Int32, // gpu layers
+    Int32, // n_batch
+    Int32, // n_ubatch
+    Int32, // flash attention (-1 auto, 0 off, 1 on)
+    Int32, // KV type K (ggml_type, 0 = default)
+    Int32, // KV type V
+    Int32, // use mmap (-1 auto, 0 no, 1 yes)
+    Int32, // use mlock
+    Pointer<NativeFunction<_ProgressNative>>);
+typedef _KvTypeFromNameC = Int32 Function(Pointer<ffi.Utf8>);
+typedef _SetPrefixReuseC = Void Function(Int32);
 typedef _LoadStateC = Int32 Function();
 typedef _LoadProgressC = Float Function();
 typedef _LoadErrorC = Pointer<ffi.Utf8> Function();
@@ -89,6 +105,22 @@ typedef _GpuIsIgpuD = int Function(int);
 typedef _GpuSelectionD = void Function(Pointer<Int32>, int);
 typedef _LoadStartD = int Function(Pointer<ffi.Utf8>, Pointer<ffi.Utf8>, int,
     int, int, Pointer<NativeFunction<_ProgressNative>>);
+typedef _LoadStartExD = int Function(
+    Pointer<ffi.Utf8>,
+    int,
+    int,
+    int,
+    int,
+    int,
+    int,
+    int,
+    int,
+    int,
+    int,
+    int,
+    Pointer<NativeFunction<_ProgressNative>>);
+typedef _KvTypeFromNameD = int Function(Pointer<ffi.Utf8>);
+typedef _SetPrefixReuseD = void Function(int);
 typedef _LoadStateD = int Function();
 typedef _LoadProgressD = double Function();
 typedef _LoadErrorD = Pointer<ffi.Utf8> Function();
@@ -153,6 +185,64 @@ class PlmBridge {
       .lookupFunction<_GpuSelectionC, _GpuSelectionD>('plm_set_gpu_selection');
   static _LoadStartD loadStart =
       _dylib.lookupFunction<_LoadStartC, _LoadStartD>('plm_load_start');
+
+  /// Optional newer ABI: full context tuning. Missing on old bundled
+  /// libraries, in which case the plain load call is used.
+  static final _LoadStartExD? loadStartEx = _lookupLoadStartEx();
+  static final _KvTypeFromNameD? kvTypeFromName = _lookupKvTypeFromName();
+  static final _SetPrefixReuseD? setPrefixReuse =
+      _lookupPrefixReuse();
+  static final _StopD? resetConversationNative =
+      _lookupResetConversation();
+
+  static _SetPrefixReuseD? _lookupPrefixReuse() {
+    try {
+      return _dylib.lookupFunction<_SetPrefixReuseC, _SetPrefixReuseD>(
+          'plm_set_prefix_reuse');
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static _StopD? _lookupResetConversation() {
+    try {
+      return _dylib.lookupFunction<_StopC, _StopD>(
+          'plm_reset_conversation');
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static _LoadStartExD? _lookupLoadStartEx() {
+    try {
+      return _dylib.lookupFunction<_LoadStartExC, _LoadStartExD>(
+          'plm_load_start_ex');
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static _KvTypeFromNameD? _lookupKvTypeFromName() {
+    try {
+      return _dylib.lookupFunction<_KvTypeFromNameC, _KvTypeFromNameD>(
+          'plm_kv_type_from_name');
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Resolves a KV cache type name ("f16", "q8_0", …) for the bridge.
+  /// Returns 0 (= bridge default) when the library is too old to know it.
+  static int kvType(String name) {
+    final lookup = kvTypeFromName;
+    if (lookup == null) return 0;
+    final ptr = name.toNativeUtf8();
+    try {
+      return lookup(ptr);
+    } finally {
+      ffi.calloc.free(ptr);
+    }
+  }
   static _LoadStateD loadState =
       _dylib.lookupFunction<_LoadStateC, _LoadStateD>('plm_load_state');
   static _LoadProgressD loadProgress = _dylib
@@ -343,23 +433,59 @@ class LinuxLlamaEngine {
 
   /// Loads a GGUF model. Returns an error message on failure, null on
   /// success — same contract as the Android LlamaController.loadModel.
+  ///
+  /// The tuning arguments mirror llama_context_params; 0 / -1 means "keep
+  /// the bridge default". They are ignored by old bridge libraries.
   Future<String?> loadModel({
     required String modelPath,
     String? mmprojPath,
     required int threads,
     required int contextSize,
     int gpuLayers = 0,
+    int threadsBatch = 0,
+    int nBatch = 0,
+    int nUbatch = 0,
+    int flashAttn = -1,
+    String kvTypeK = 'f16',
+    String kvTypeV = 'f16',
+    int useMmap = -1,
+    int useMlock = 0,
+    int prefixReuse = -1,
   }) async {
     PlmBridge.setQuiet(1);
+    if (prefixReuse >= 0) {
+      PlmBridge.setPrefixReuse?.call(prefixReuse);
+    }
 
     final pathPtr = modelPath.toNativeUtf8();
-    final mmprojPtr = (mmprojPath ?? '').isEmpty
-        ? Pointer<ffi.Utf8>.fromAddress(0)
-        : mmprojPath!.toNativeUtf8();
-    final rc = PlmBridge.loadStart(
-        pathPtr, mmprojPtr, contextSize, threads, gpuLayers, nullptr);
+    final hasMmproj = (mmprojPath ?? '').isNotEmpty;
+    final mmprojPtr = hasMmproj
+        ? mmprojPath!.toNativeUtf8()
+        : Pointer<ffi.Utf8>.fromAddress(0);
+    int rc;
+    final ex = PlmBridge.loadStartEx;
+    if (ex != null) {
+      rc = ex(
+        pathPtr,
+        contextSize,
+        threads,
+        threadsBatch,
+        gpuLayers,
+        nBatch,
+        nUbatch,
+        flashAttn,
+        PlmBridge.kvType(kvTypeK),
+        PlmBridge.kvType(kvTypeV),
+        useMmap,
+        useMlock,
+        nullptr,
+      );
+    } else {
+      rc = PlmBridge.loadStart(
+          pathPtr, mmprojPtr, contextSize, threads, gpuLayers, nullptr);
+    }
     ffi.calloc.free(pathPtr);
-    if ((mmprojPath ?? '').isNotEmpty) ffi.calloc.free(mmprojPtr);
+    if (hasMmproj) ffi.calloc.free(mmprojPtr);
     if (rc != 0) return PlmBridge.lastErrorString();
 
     final completer = Completer<String?>();
@@ -493,7 +619,8 @@ class LinuxLlamaEngine {
   }
 
   Future<void> resetConversation() async {
-    // The bridge clears the KV cache at the start of every generation.
+    // Free the cached KV prefix so a new chat session starts clean.
+    PlmBridge.resetConversationNative?.call();
   }
 
   Future<ContextInfo?> getContextInfo() async {

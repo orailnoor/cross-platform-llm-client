@@ -69,6 +69,29 @@ void main() {
     });
   });
 
+  group('TpsOptimizer native bridge policy', () {
+    test('desktop threads use the measured sweet spot', () {
+      // Measured on the i5-8350U (4c/8t): 6 threads 9.6 TPS, 8 collapse to
+      // 0.8 TPS. The 24-thread box measured 9 threads best.
+      expect(TpsOptimizerService.threadsForDevice(8, desktop: true), 6);
+      expect(TpsOptimizerService.threadsForDevice(24, desktop: true), 9);
+      expect(TpsOptimizerService.threadsForDevice(2, desktop: true), 2);
+    });
+
+    test('phones leave the thread choice to the native plugin', () {
+      expect(TpsOptimizerService.threadsForDevice(8, desktop: false), 0);
+    });
+
+    test('ubatch shrinks when RAM is tight', () {
+      // Unknown RAM keeps the 512 default; low-RAM devices get a smaller
+      // compute buffer (128–512 measured within noise for decode).
+      expect(TpsOptimizerService.ubatchForDevice(availableRamMb: 0), 512);
+      expect(TpsOptimizerService.ubatchForDevice(availableRamMb: 8192), 512);
+      expect(TpsOptimizerService.ubatchForDevice(availableRamMb: 3000), 256);
+      expect(TpsOptimizerService.ubatchForDevice(availableRamMb: 1500), 128);
+    });
+  });
+
   group('TpsProfile serialization', () {
     test('round-trips the fields the UI needs', () {
       final p = profile(workerRamGb: 8, gpuSelected: true);

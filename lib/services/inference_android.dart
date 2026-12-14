@@ -7,7 +7,9 @@ import 'package:get/get.dart';
 import 'package:llama_flutter_android/llama_flutter_android.dart';
 
 import 'cluster_service.dart';
+import 'hive_service.dart';
 import 'inference_linux_engine.dart';
+import 'tps_optimizer_service.dart';
 
 /// Whether the current platform supports local inference.
 bool get supportsLocalInference =>
@@ -239,13 +241,42 @@ class InferenceEngine {
       }
     } catch (_) {}
 
-    // Respect the core count configured in the cluster view (0 = all).
-    var threads = Platform.numberOfProcessors;
+    // Respect the core count configured in the cluster view (0 = auto).
+    // The old default was every logical CPU; on the i5-8350U that measured
+    // 0.8 TPS vs 9.6 TPS at 6 threads (SMT siblings thrash the shared cache).
+    final logical = Platform.numberOfProcessors;
+    var threads = TpsOptimizerService.threadsForDevice(logical, desktop: true);
+    if (threads <= 0) threads = logical;
     try {
       final configured = Get.find<ClusterService>().cpuThreads.value;
       if (configured > 0) threads = configured;
     } catch (_) {}
     threads = threads.clamp(1, 256);
+
+    // Tuning overrides stay user-tunable through Hive settings (no UI needed):
+    // tps_n_batch, tps_n_ubatch, tps_threads_batch, tps_flash_attn,
+    // tps_kv_cache_type, tps_kv_cache_type_k/_v, tps_use_mmap, tps_use_mlock.
+    int settingInt(String key, int fallback) {
+      try {
+        return Get.find<HiveService>().getSetting<int>(key) ?? fallback;
+      } catch (_) {
+        return fallback;
+      }
+    }
+
+    String settingString(String key, String fallback) {
+      try {
+        return Get.find<HiveService>().getSetting<String>(key) ?? fallback;
+      } catch (_) {
+        return fallback;
+      }
+    }
+
+    final freeRamMb = LinuxLlamaEngine.freeRamBytes ~/ (1024 * 1024);
+    final nUbatch = settingInt('tps_n_ubatch',
+        TpsOptimizerService.ubatchForDevice(availableRamMb: freeRamMb));
+    final flashAttn = settingInt('tps_flash_attn', 1);
+    final kvType = settingString('tps_kv_cache_type', 'f16');
 
     if (mmprojPath != null) {
       print('[Inference] Linux bridge is text-only â€” mmproj ignored');
@@ -255,6 +286,15 @@ class InferenceEngine {
       modelPath: modelPath,
       mmprojPath: null,
       threads: threads,
+      threadsBatch: settingInt('tps_threads_batch', 0),
+      nBatch: settingInt('tps_n_batch', 0),
+      nUbatch: nUbatch,
+      flashAttn: flashAttn,
+      kvTypeK: settingString('tps_kv_cache_type_k', kvType),
+      kvTypeV: settingString('tps_kv_cache_type_v', kvType),
+      useMmap: settingInt('tps_use_mmap', -1),
+      useMlock: settingInt('tps_use_mlock', 0),
+      prefixReuse: settingInt('tps_prefix_reuse', 1),
       contextSize: contextSize,
       gpuLayers: 0,
     );
@@ -263,7 +303,8 @@ class InferenceEngine {
     }
 
     print(
-        '[Inference] âœ“ Model loaded: CPU ($threads threads), ctx=$contextSize');
+        '[Inference] âœ“ Model loaded: CPU ($threads threads, ubatch $nUbatch, '
+        'flash_attn $flashAttn, kv $kvType), ctx=$contextSize');
     return LoadResult(
       success: true,
       message: 'Model loaded (CPU, $threads threads).',
