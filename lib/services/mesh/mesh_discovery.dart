@@ -1,9 +1,11 @@
 // LAN discovery for the device mesh.
 //
 // Discovery has two layers, mirroring the model-sharing service:
-// 1. UDP broadcast announcements that carry the passcode-derived group id
-//    and an HMAC signature. Only devices that entered the same passcode
-//    accept each other, and the passcode itself is never sent.
+// 1. UDP broadcast announcements that carry the group id and (with a
+//    passcode) an HMAC signature. Only devices of the same group accept each
+//    other: devices that entered the same passcode, or all devices without a
+//    passcode (the open group has an empty group id). The passcode itself is
+//    never sent.
 // 2. A rate-limited TCP probe of the local /24 on the control port, for
 //    networks that filter broadcasts (Windows Firewall, Android multicast
 //    filtering, Wi-Fi AP isolation).
@@ -18,7 +20,7 @@ import 'dart:io';
 
 import 'mesh_security.dart';
 
-/// One device found on the LAN that proved it knows the mesh passcode.
+/// One device found on the LAN that belongs to the same mesh group.
 class MeshDiscoveryPeer {
   final String id;
   final String name;
@@ -44,7 +46,7 @@ class MeshDiscovery {
     required this.onPeer,
     this.rpcEndpoint,
     this.masterId,
-  }) : groupId = MeshSecurity.groupId(key);
+  }) : groupId = key == null ? '' : MeshSecurity.groupId(key);
 
   /// UDP port used for announcements. Distinct from the model-sharing and
   /// storage discovery ports (50054 and 50056).
@@ -55,7 +57,10 @@ class MeshDiscovery {
   final String nodeId;
   final String nodeName;
   final int controlPort;
-  final List<int> key;
+
+  /// Passcode-derived HMAC key, or null for an open mesh. Open devices form
+  /// the group with the empty id and announce without a signature.
+  final List<int>? key;
   final String groupId;
   final void Function(MeshDiscoveryPeer peer) onPeer;
   final String? Function()? rpcEndpoint;
@@ -68,6 +73,10 @@ class MeshDiscovery {
   final _seenNonces = MeshReplayCache();
   final _lastSubnetScan = <String, int>{};
   List<String> _localAddresses = const [];
+
+  /// Set by [stop]; a bind that completes afterwards is closed again instead
+  /// of resurrecting a stopped discovery (app suspend, network change).
+  bool _wantRunning = false;
 
   bool get running => _socket != null;
 
@@ -87,13 +96,19 @@ class MeshDiscovery {
 
   Future<void> start() async {
     if (_socket != null) return;
+    _wantRunning = true;
     await _refreshLocalAddresses();
     try {
-      final socket = await RawDatagramSocket.bind(
-          InternetAddress.anyIPv4, port,
+      final socket = await RawDatagramSocket.bind(InternetAddress.anyIPv4, port,
           reuseAddress: true,
           // reusePort is not supported on Windows.
           reusePort: !Platform.isWindows);
+      // stop() may have run while bind() was in flight (app suspended, mesh
+      // turned off): don't resurrect a stopped discovery.
+      if (!_wantRunning) {
+        socket.close();
+        return;
+      }
       socket.broadcastEnabled = true;
       _socket = socket;
       socket.listen((event) {
@@ -114,6 +129,7 @@ class MeshDiscovery {
   }
 
   Future<void> stop() async {
+    _wantRunning = false;
     _announceTimer?.cancel();
     _announceTimer = null;
     _scanTimer?.cancel();
@@ -151,16 +167,19 @@ class MeshDiscovery {
     final nonce = MeshSecurity.newNonce();
     final rpc = rpcEndpoint?.call();
     final master = masterId?.call();
-    final sig = MeshSecurity.signDiscovery(
-      key: key,
-      groupId: groupId,
-      nodeId: nodeId,
-      controlPort: controlPort,
-      rpcEndpoint: rpc,
-      masterId: master,
-      tsMs: ts,
-      nonce: nonce,
-    );
+    final key = this.key;
+    final sig = key == null
+        ? null
+        : MeshSecurity.signDiscovery(
+            key: key,
+            groupId: groupId,
+            nodeId: nodeId,
+            controlPort: controlPort,
+            rpcEndpoint: rpc,
+            masterId: master,
+            tsMs: ts,
+            nonce: nonce,
+          );
     return {
       't': _type,
       'gid': groupId,
@@ -171,7 +190,7 @@ class MeshDiscovery {
       'master': master,
       'ts': ts,
       'nonce': nonce,
-      'sig': sig,
+      if (sig != null) 'sig': sig,
     };
   }
 
@@ -207,25 +226,32 @@ class MeshDiscovery {
           id == nodeId ||
           cport == null ||
           ts == null ||
-          nonce == null ||
-          sig == null) {
+          nonce == null) {
         return null;
       }
       final now = DateTime.now().millisecondsSinceEpoch;
       if ((now - ts).abs() > _maxTsSkew.inMilliseconds) return null;
-      if (!MeshSecurity.verifyDiscovery(
-        key: key,
-        groupId: groupId,
-        nodeId: id,
-        controlPort: cport,
-        rpcEndpoint: rpc,
-        masterId: master,
-        tsMs: ts,
-        nonce: nonce,
-        signature: sig,
-      )) {
-        return null;
+      final key = this.key;
+      if (key != null) {
+        // Closed group: the announcement must be signed with the same
+        // passcode-derived key.
+        if (sig == null ||
+            !MeshSecurity.verifyDiscovery(
+              key: key,
+              groupId: groupId,
+              nodeId: id,
+              controlPort: cport,
+              rpcEndpoint: rpc,
+              masterId: master,
+              tsMs: ts,
+              nonce: nonce,
+              signature: sig,
+            )) {
+          return null;
+        }
       }
+      // Open group (no passcode): nothing to verify, but still drop repeated
+      // announcements so one device cannot flood us.
       if (!_seenNonces.accept(nodeId: id, nonce: nonce, tsMs: ts)) {
         return null;
       }
@@ -273,24 +299,30 @@ class MeshDiscovery {
       client = HttpClient()
         ..connectionTimeout = const Duration(milliseconds: 700);
       const path = '/mesh/info';
-      final ts = DateTime.now().millisecondsSinceEpoch;
-      final nonce = MeshSecurity.newNonce();
-      final sig = MeshSecurity.sign(
-        key: key,
-        nodeId: nodeId,
-        tsMs: ts,
-        nonce: nonce,
-        method: 'GET',
-        path: path,
-        body: const [],
-      );
       final request =
           await client.getUrl(Uri.parse('http://$ip:$controlPort$path'));
-      request.headers
-        ..set('x-plm-node', nodeId)
-        ..set('x-plm-ts', '$ts')
-        ..set('x-plm-nonce', nonce)
-        ..set('x-plm-sig', sig);
+      final key = this.key;
+      if (key != null) {
+        final ts = DateTime.now().millisecondsSinceEpoch;
+        final nonce = MeshSecurity.newNonce();
+        final sig = MeshSecurity.sign(
+          key: key,
+          nodeId: nodeId,
+          tsMs: ts,
+          nonce: nonce,
+          method: 'GET',
+          path: path,
+          body: const [],
+        );
+        request.headers
+          ..set('x-plm-node', nodeId)
+          ..set('x-plm-ts', '$ts')
+          ..set('x-plm-nonce', nonce)
+          ..set('x-plm-sig', sig);
+      } else {
+        // Open group: identify ourselves without a signature.
+        request.headers.set('x-plm-node', nodeId);
+      }
       final response = await request.close();
       final body = await response.transform(utf8.decoder).join();
       if (response.statusCode != HttpStatus.ok) return;
@@ -299,8 +331,19 @@ class MeshDiscovery {
       final map = Map<String, dynamic>.from(decoded);
       final id = map['id'] as String?;
       if (id == null || id == nodeId) return;
-      final controlEndpoint = map['controlEndpoint'] as String? ?? '$ip:$controlPort';
-      final cport = int.tryParse(controlEndpoint.split(':').last) ?? controlPort;
+      // The control plane answered, but only trust it when it belongs to the
+      // same group: a passcode-protected device ignores open announcements,
+      // and an open device must not pull in a protected one.
+      final group = (map['groupId'] as String?) ?? '';
+      if (key == null
+          ? group.isNotEmpty
+          : (group.isNotEmpty && group != groupId)) {
+        return;
+      }
+      final controlEndpoint =
+          map['controlEndpoint'] as String? ?? '$ip:$controlPort';
+      final cport =
+          int.tryParse(controlEndpoint.split(':').last) ?? controlPort;
       final peer = MeshDiscoveryPeer(
         id: id,
         name: (map['name'] as String?) ?? id,

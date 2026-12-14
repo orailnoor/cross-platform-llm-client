@@ -11,6 +11,7 @@ import '../models/ai_model.dart';
 import '../services/download_service.dart';
 import '../services/inference_service.dart';
 import '../services/local_image_service.dart';
+import '../services/mesh/mesh_logic.dart';
 import '../services/system_ai_service.dart';
 
 const _tabular = [FontFeature.tabularFigures()];
@@ -1588,6 +1589,15 @@ class ModelView extends GetView<ModelController> {
             () => _confirmDeleteModel(context, actualFilename),
           ),
         if (!isCurrentlyDownloading &&
+            isDownloaded &&
+            controller.isImageModel(model))
+          (
+            Icons.devices_other_rounded,
+            'Load on another device…',
+            false,
+            () => _showRemoteImageLoad(context, actualFilename),
+          ),
+        if (!isCurrentlyDownloading &&
             !isDownloaded &&
             model.url.trim().isNotEmpty)
           (
@@ -1829,35 +1839,198 @@ class ModelView extends GetView<ModelController> {
           ]);
         }
         return AppGroup(children: [
-          for (final m in models)
-            AppRow(
-              icon: m.isSystem
-                  ? Icons.auto_awesome_rounded
-                  : Icons.memory_rounded,
-              title: m.modelName,
-              subtitle:
-                  '${m.nodeName} · ${m.isSystem ? 'system model' : 'hosted model'} · mesh',
-              trailing: settings.inferenceMode.value == 'mesh' &&
-                      settings.meshModelNodeId.value == m.nodeId &&
-                      settings.meshModelName.value == m.modelName
-                  ? const Icon(Icons.check_circle_rounded,
-                      size: 20, color: Color(0xFF34C759))
-                  : null,
-              onTap: () async {
-                await settings.selectMeshModel(
-                  nodeId: m.nodeId,
-                  nodeName: m.nodeName,
-                  modelName: m.modelName,
-                  isSystem: m.isSystem,
-                );
-                showToast('Mesh model',
-                    'Chat now uses ${m.modelName} on ${m.nodeName}.',
-                    tone: ToastTone.success);
-              },
-            ),
+          for (final m in models) _meshModelRow(mesh, settings, m),
         ]);
       }),
     ];
+  }
+
+  /// One row per model hosted elsewhere. All devices serving it are listed;
+  /// offline ones are marked instead of silently disappearing.
+  Widget _meshModelRow(
+      MeshClusterService mesh, SettingsController settings, MeshHostedModel m) {
+    final hosts = MeshLogic.modelHosts(
+        nodes: mesh.nodes,
+        modelName: m.modelName,
+        isSystem: m.isSystem,
+        isImage: m.isImage);
+    final online = hosts.where((h) => h.online).toList();
+    final hostLabel = hosts.isEmpty
+        ? m.nodeName
+        : hosts.map((h) => h.online ? h.name : '${h.name} (offline)').join(', ');
+    // Selection follows the model, not the host: the same model served by
+    // another device still counts as selected.
+    final selected = settings.inferenceMode.value == 'mesh' &&
+        settings.meshModelName.value == m.modelName &&
+        settings.meshModelIsSystem.value == m.isSystem &&
+        settings.meshModelIsImage.value == m.isImage;
+    final nodeId = online.isEmpty ? m.nodeId : online.first.id;
+    final nodeName = online.isEmpty ? m.nodeName : online.first.name;
+    final kindLabel = m.isSystem
+        ? 'system model'
+        : m.isImage
+            ? 'image model'
+            : 'hosted model';
+    return AppRow(
+      icon: m.isSystem
+          ? Icons.auto_awesome_rounded
+          : m.isImage
+              ? Icons.image_rounded
+              : Icons.memory_rounded,
+      title: m.modelName,
+      subtitle: '$hostLabel · $kindLabel · mesh',
+      trailing: selected
+          ? const Icon(Icons.check_circle_rounded,
+              size: 20, color: Color(0xFF34C759))
+          : null,
+      onTap: () async {
+        await settings.selectMeshModel(
+          nodeId: nodeId,
+          nodeName: nodeName,
+          modelName: m.modelName,
+          isSystem: m.isSystem,
+          isImage: m.isImage,
+        );
+        showToast(
+            'Mesh model',
+            m.isImage
+                ? 'Image generation now runs on $nodeName.'
+                : 'Chat now uses ${m.modelName} on $nodeName.',
+            tone: ToastTone.success);
+      },
+    );
+  }
+
+  /// "Load on another device…": pick a mesh device that can host Stable
+  /// Diffusion, load a model that is downloaded here on it (the file must
+  /// exist there too), or unload one that is already loaded there.
+  void _showRemoteImageLoad(BuildContext context, String filename) {
+    if (!Get.isRegistered<MeshClusterService>()) {
+      showToast('Device mesh', 'The device mesh is not available.',
+          tone: ToastTone.warning);
+      return;
+    }
+    final mesh = Get.find<MeshClusterService>();
+    if (!mesh.clusterEnabled.value) {
+      showToast('Device mesh is off',
+          'Turn the mesh on to use a model on another device.',
+          tone: ToastTone.warning);
+      return;
+    }
+    final busy = <String>{}.obs;
+    showAppSheet<void>(
+      context,
+      title: 'Load on another device',
+      subtitle: filename,
+      builder: (ctx) => Obx(() {
+        final candidates =
+            MeshLogic.imageHostCandidates(nodes: mesh.nodes, selfId: mesh.nodeId);
+        final loaded = candidates.where((n) => n.imageModelLoaded).toList();
+        final working = busy.isNotEmpty;
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (candidates.isEmpty)
+              const AppNotice(
+                'No other device in the mesh can host image models right '
+                'now. Image models run on Android and iOS devices only.',
+                icon: Icons.devices_other_rounded,
+              )
+            else
+              AppGroup(dividerIndent: 60, children: [
+                for (final n in candidates)
+                  AppRow(
+                    icon: Icons.phone_android_rounded,
+                    title: n.name,
+                    subtitle: [
+                      if (n.imageModelLoaded)
+                        'Loaded: ${n.imageModelName ?? 'image model'}'
+                      else
+                        'Ready to load',
+                      if (n.imageGenerating) 'generating',
+                      if (n.imageBackend != null) n.imageBackend!,
+                    ].join(' · '),
+                    trailing: busy.contains(n.id)
+                        ? const SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(strokeWidth: 2))
+                        : null,
+                    onTap: working
+                        ? null
+                        : () => _loadImageOnNode(mesh, n, filename, busy),
+                  ),
+              ]),
+            if (loaded.isNotEmpty) ...[
+              const SectionHeader('Loaded image models'),
+              AppGroup(dividerIndent: 60, children: [
+                for (final n in loaded)
+                  AppRow(
+                    icon: Icons.stop_circle_outlined,
+                    title: 'Unload on ${n.name}',
+                    subtitle: n.imageModelName ?? '',
+                    destructive: true,
+                    onTap: working
+                        ? null
+                        : () => _unloadImageOnNode(mesh, n, busy),
+                  ),
+              ]),
+            ],
+          ],
+        );
+      }),
+    );
+  }
+
+  Future<void> _loadImageOnNode(MeshClusterService mesh, MeshNodeInfo node,
+      String filename, Set<String> busy) async {
+    busy.add(node.id);
+    try {
+      final result =
+          await mesh.loadImageRemote(nodeId: node.id, filename: filename);
+      final ok = result['loaded'] == true;
+      showToast(
+        ok ? 'Image model' : 'Model not loaded',
+        (result['result'] ?? '').toString(),
+        tone: ok ? ToastTone.success : ToastTone.warning,
+        duration:
+            ok ? const Duration(seconds: 3) : const Duration(seconds: 6),
+      );
+    } catch (e) {
+      final message = e.toString();
+      final missing = message.contains('409') ||
+          message.toLowerCase().contains('not found');
+      final busy = message.contains('429');
+      showToast(
+        'Could not load on ${node.name}',
+        missing
+            ? 'The file is not on ${node.name} yet. Copy it first with '
+                '"Models on LAN", then try again.'
+            : busy
+                ? '${node.name} is busy right now. Wait for the running job, '
+                    'then try again.'
+                : message,
+        tone: ToastTone.error,
+        duration: const Duration(seconds: 6),
+      );
+    } finally {
+      busy.remove(node.id);
+    }
+  }
+
+  Future<void> _unloadImageOnNode(
+      MeshClusterService mesh, MeshNodeInfo node, Set<String> busy) async {
+    busy.add(node.id);
+    try {
+      await mesh.unloadImageRemote(nodeId: node.id);
+      showToast('Image model', 'Unloaded on ${node.name}.',
+          tone: ToastTone.success);
+    } catch (e) {
+      showToast('Could not unload on ${node.name}', '$e',
+          tone: ToastTone.error);
+    } finally {
+      busy.remove(node.id);
+    }
   }
 
   /// Browse: the catalogue for the selected type, recommended pick first.

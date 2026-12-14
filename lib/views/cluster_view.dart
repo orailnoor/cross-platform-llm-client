@@ -6,6 +6,8 @@ import 'package:llama_flutter_android/llama_flutter_android.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 
+import '../core/constants.dart';
+import '../core/platform_caps.dart';
 import '../core/ui.dart';
 import '../services/cluster_service.dart';
 import '../services/inference_service.dart';
@@ -348,6 +350,14 @@ class _ClusterViewState extends State<ClusterView> {
               onPressed: () => Navigator.pop(ctx, 'master'),
             ),
           if (!node.isMaster) const SizedBox(height: 10),
+          if (node.controlEndpoint != null) ...[
+            TonalButton.neutral(
+              ctx,
+              label: 'Settings',
+              onTap: () => Navigator.pop(ctx, 'settings'),
+            ),
+            const SizedBox(height: 10),
+          ],
           TonalButton.neutral(
             ctx,
             label: 'Remove device',
@@ -363,11 +373,27 @@ class _ClusterViewState extends State<ClusterView> {
             '${node.name} hosts the model for the whole mesh.',
             tone: ToastTone.success);
       }
+    } else if (action == 'settings') {
+      await _openRemoteSettings(node);
     } else if (action == 'remove') {
       final w = Get.find<ClusterService>().workers.firstWhereOrNull(
           (w) => '${w.host}:${w.port}' == node.rpcEndpoint);
       if (w != null) await cluster.remove(w);
     }
+  }
+
+  /// Reads and changes the settings of another mesh device over its control
+  /// plane. The peer exposes only the whitelist from MeshLogic.remoteSettings.
+  Future<void> _openRemoteSettings(MeshNodeInfo node) async {
+    final endpoint = node.controlEndpoint;
+    if (endpoint == null) return;
+    await showAppSheet<void>(
+      context,
+      title: '${node.name} settings',
+      subtitle: 'Changes apply on that device immediately · $endpoint',
+      builder: (_) =>
+          _RemoteSettingsSheet(mesh: mesh, node: node, endpoint: endpoint),
+    );
   }
 
   // ── Network analysis ─────────────────────────────────────────────────
@@ -426,11 +452,20 @@ class _ClusterViewState extends State<ClusterView> {
     final t = AppTokens.of(context);
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       SectionHeader('Pair a device'),
-      PrimaryButton(
-        label: 'Scan a device\'s QR code',
-        icon: Icons.qr_code_scanner_rounded,
-        onPressed: _scanQr,
-      ),
+      // mobile_scanner has no camera implementation on Linux/Windows: the
+      // code is entered as text or IP there instead.
+      if (PlatformCaps.canScanQr(PlatformCaps.current))
+        PrimaryButton(
+          label: 'Scan a device\'s QR code',
+          icon: Icons.qr_code_scanner_rounded,
+          onPressed: _scanQr,
+        )
+      else
+        Text(
+          'QR scanning needs a camera app (Android, iOS, macOS, web). '
+          'Enter the device\'s IP address instead.',
+          style: t.caption,
+        ),
       const SizedBox(height: 10),
       Row(children: [
         PillButton(
@@ -621,6 +656,7 @@ class _ClusterViewState extends State<ClusterView> {
   }
 
   Future<void> _scanQr() async {
+    if (!PlatformCaps.canScanQr(PlatformCaps.current)) return;
     final code = await Get.to<String>(() => const _QrScanPage());
     if (code != null) await _report(cluster.addFromQr(code));
   }
@@ -923,6 +959,463 @@ class _QrScanPageState extends State<_QrScanPage> {
           ),
         ),
       ]),
+    );
+  }
+}
+
+/// Bottom sheet that reads and edits the whitelisted settings of another mesh
+/// device. Changes are shown optimistically, sent in order, and reverted with
+/// a toast when the peer rejects them (the peer also answers 409 while it is
+/// generating or busy applying another patch).
+class _RemoteSettingsSheet extends StatefulWidget {
+  final MeshClusterService mesh;
+  final MeshNodeInfo node;
+  final String endpoint;
+
+  const _RemoteSettingsSheet(
+      {required this.mesh, required this.node, required this.endpoint});
+
+  @override
+  State<_RemoteSettingsSheet> createState() => _RemoteSettingsSheetState();
+}
+
+class _RemoteSettingsSheetState extends State<_RemoteSettingsSheet> {
+  Map<String, dynamic>? _settings;
+  Map<String, dynamic> _limits = const {};
+  final Map<String, dynamic> _drafts = {};
+  bool _loading = true;
+  bool? _peerHasPasscode;
+  String? _error;
+  Future<void> _queue = Future.value();
+  late final TextEditingController _promptController;
+  late final TextEditingController _stopController;
+  bool _seeded = false;
+
+  MeshClusterService get _mesh => widget.mesh;
+  String get _endpoint => widget.endpoint;
+
+  @override
+  void initState() {
+    super.initState();
+    _promptController = TextEditingController();
+    _stopController = TextEditingController();
+    unawaited(_load());
+  }
+
+  @override
+  void dispose() {
+    _promptController.dispose();
+    _stopController.dispose();
+    super.dispose();
+  }
+
+  static Map<String, dynamic> _asMap(Object? value) => value is Map
+      ? Map<String, dynamic>.from(value)
+      : <String, dynamic>{};
+
+  Future<void> _load() async {
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    final answer = await _mesh.getRemoteSettings(_endpoint);
+    if (!mounted) return;
+    setState(() {
+      _loading = false;
+      if (answer == null) {
+        _error = 'No answer from ${widget.node.name}. It may be offline, or '
+            'it runs an older PrivateLM without remote settings.';
+        return;
+      }
+      if (answer['unauthorized'] == true) {
+        _error = 'Passcode mismatch: ${widget.node.name} and this device must '
+            'use the same mesh passcode.';
+        return;
+      }
+      _settings = _asMap(answer['settings']);
+      _limits = _asMap(answer['limits']);
+      _peerHasPasscode = answer.containsKey('hasPasscode')
+          ? answer['hasPasscode'] == true
+          : null;
+      if (!_seeded) {
+        _seeded = true;
+        _promptController.text = '${_settings!['globalSystemPrompt'] ?? ''}';
+        _stopController.text = _stopText();
+      }
+    });
+  }
+
+  String _stopText() {
+    final raw = _settings?['stopSequences'];
+    return raw is List ? raw.join('\n') : '';
+  }
+
+  List<int> _steps(String key, List<int> fallback) {
+    final raw = _limits[key];
+    if (raw is! List) return fallback;
+    final out = [
+      for (final v in raw)
+        if (v is num) v.toInt()
+    ];
+    return out.isEmpty ? fallback : out;
+  }
+
+  int _stepIndex(List<int> steps, int value) {
+    var best = 0;
+    for (var i = 1; i < steps.length; i++) {
+      if ((steps[i] - value).abs() < (steps[best] - value).abs()) best = i;
+    }
+    return best;
+  }
+
+  /// Shows [value] right away, then applies it on the peer. A failed change is
+  /// replaced by the peer's fresh snapshot (or the old value) and a toast.
+  void _apply(String setting, Object? value) {
+    final settings = _settings;
+    if (settings == null || settings[setting] == value) return;
+    final previous = settings[setting];
+    setState(() => settings[setting] = value);
+    _queue = _queue.then((_) async {
+      try {
+        final answer =
+            await _mesh.applyRemoteSettings(_endpoint, {setting: value});
+        if (!mounted) return;
+        final fresh = _asMap(answer['settings']);
+        final ok = answer['ok'] == true;
+        setState(() {
+          if (fresh.isNotEmpty) {
+            _settings = fresh;
+          } else if (!ok && _settings != null) {
+            _settings![setting] = previous;
+          }
+        });
+        if (!ok) {
+          final errors = _asMap(answer['errors']);
+          final message = errors[setting]?.toString() ??
+              answer['error']?.toString() ??
+              'The other device rejected the change.';
+          showToast('Not applied', message, tone: ToastTone.error);
+        }
+      } catch (_) {
+        // Keep the queue alive: one failed round must not block later ones.
+      }
+    });
+  }
+
+  // ── Rows ──────────────────────────────────────────────────────────────
+
+  Widget _switchRow(String setting, String title, String subtitle,
+          IconData icon) =>
+      AppRow(
+        icon: icon,
+        title: title,
+        subtitle: subtitle,
+        trailing: Switch.adaptive(
+          value: _settings?[setting] == true,
+          onChanged: (value) => _apply(setting, value),
+        ),
+      );
+
+  Widget _sliderRow({
+    required String setting,
+    required String title,
+    required double value,
+    required double min,
+    required double max,
+    required int? divisions,
+    required String Function(double) format,
+    Object Function(double)? toValue,
+    String? caption,
+  }) {
+    final t = AppTokens.of(context);
+    final shown = value.clamp(min, max);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 10),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Row(children: [
+          Expanded(child: Text(title, style: t.body)),
+          Text(format(shown), style: t.body.copyWith(color: t.muted)),
+        ]),
+        Slider(
+          value: shown,
+          min: min,
+          max: max,
+          divisions: divisions,
+          onChanged: (v) => setState(() => _drafts[setting] = v),
+          onChangeEnd: (v) {
+            setState(() => _drafts.remove(setting));
+            _apply(setting, toValue == null ? v : toValue(v));
+          },
+        ),
+        if (caption != null) Text(caption, style: t.small),
+      ]),
+    );
+  }
+
+  Widget _stepSlider({
+    required String setting,
+    required String title,
+    required List<int> steps,
+    String? caption,
+  }) {
+    final current = (_settings?[setting] as num?)?.toInt() ?? steps.first;
+    final draft = (_drafts[setting] as num?)?.toDouble();
+    return _sliderRow(
+      setting: setting,
+      title: title,
+      value: draft ?? _stepIndex(steps, current).toDouble(),
+      min: 0,
+      max: (steps.length - 1).toDouble(),
+      divisions: steps.length > 1 ? steps.length - 1 : null,
+      format: (v) => AppConstants.formatContextTokens(
+          steps[v.round().clamp(0, steps.length - 1)]),
+      toValue: (v) => steps[v.round().clamp(0, steps.length - 1)],
+      caption: caption,
+    );
+  }
+
+  Widget _segmentedTile<T>({
+    required String setting,
+    required String title,
+    required List<(T, String)> items,
+    String? caption,
+  }) {
+    final t = AppTokens.of(context);
+    final current = _settings?[setting];
+    var selected = items.first.$1;
+    for (final item in items) {
+      if (item.$1 == current) selected = item.$1;
+    }
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Text(title, style: t.body),
+        const SizedBox(height: 8),
+        AppSegmented<T>(
+          items: items,
+          selected: selected,
+          onChanged: (value) => _apply(setting, value),
+        ),
+        if (caption != null) ...[
+          const SizedBox(height: 6),
+          Text(caption, style: t.small),
+        ],
+      ]),
+    );
+  }
+
+  Widget _textRow({
+    required String setting,
+    required String title,
+    required TextEditingController controller,
+    int maxLines = 3,
+    String? hint,
+    Object? Function(String text)? fromText,
+  }) {
+    final t = AppTokens.of(context);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Row(children: [
+          Expanded(child: Text(title, style: t.body)),
+          PillButton(
+            label: 'Apply',
+            onPressed: () => _apply(
+                setting,
+                fromText == null
+                    ? controller.text.trim()
+                    : fromText(controller.text)),
+          ),
+        ]),
+        const SizedBox(height: 8),
+        TextField(
+          controller: controller,
+          minLines: 1,
+          maxLines: maxLines,
+          decoration: appInputDecoration(context, hint: hint),
+        ),
+      ]),
+    );
+  }
+
+  Widget _inferenceModeRow() {
+    final current = '${_settings?['inferenceMode'] ?? 'local'}';
+    const modes = ['local', 'mesh', 'system', 'cloud'];
+    return _segmentedTile<String>(
+      setting: 'inferenceMode',
+      title: 'Inference mode',
+      items: [
+        for (final mode in modes)
+          (mode, mode[0].toUpperCase() + mode.substring(1)),
+        if (!modes.contains(current)) (current, current),
+      ],
+      caption: 'Changing this while the model is generating is refused.',
+    );
+  }
+
+  Widget _liteRtModeTile() {
+    final current = '${_settings?['litertPerformanceMode'] ?? 'auto_fast'}';
+    const modes = ['auto_fast', 'gpu_fast', 'cpu_safe'];
+    return _segmentedTile<String>(
+      setting: 'litertPerformanceMode',
+      title: 'LiteRT performance',
+      items: [
+        for (final mode in modes)
+          (
+            mode,
+            mode == 'auto_fast'
+                ? 'Auto'
+                : mode == 'gpu_fast'
+                    ? 'GPU'
+                    : 'CPU'
+          ),
+        if (!modes.contains(current)) (current, current),
+      ],
+    );
+  }
+
+  Widget _imageSizeRow() {
+    final t = AppTokens.of(context);
+    final size = (_settings?['imageGenSize'] as num?)?.toInt() ?? 0;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Text('Image size', style: t.body),
+        const SizedBox(height: 8),
+        AppChips<int>(
+          items: const [
+            (0, 'Auto'),
+            (256, '256'),
+            (320, '320'),
+            (384, '384'),
+            (512, '512'),
+          ],
+          selected: size,
+          onSelected: (value) => _apply('imageGenSize', value),
+        ),
+      ]),
+    );
+  }
+
+  Widget _preferredMasterRow() {
+    final id = '${_settings?['mesh.preferredMaster'] ?? ''}';
+    return AppRow(
+      icon: Icons.push_pin_outlined,
+      title: 'Preferred master',
+      subtitle: id.isEmpty ? 'Automatic (elected)' : id,
+      trailing: id.isEmpty
+          ? null
+          : TextButton(
+              onPressed: () => _apply('mesh.preferredMaster', ''),
+              child: const Text('Clear'),
+            ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final t = AppTokens.of(context);
+    if (_loading) {
+      return const Padding(
+        padding: EdgeInsets.symmetric(vertical: 40),
+        child: Center(child: CircularProgressIndicator()),
+      );
+    }
+    if (_settings == null) {
+      return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        AppNotice(_error ?? 'Could not read the settings.',
+            icon: Icons.cloud_off_rounded, color: t.orange),
+        const SizedBox(height: 12),
+        PrimaryButton(label: 'Retry', onPressed: _load),
+      ]);
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (!(_peerHasPasscode ?? _mesh.hasPasscode)) ...[
+          AppNotice(
+              'This mesh has no passcode: any device on the network can read '
+              'and change these settings. Set a mesh passcode in Device mesh '
+              'to protect them.',
+              icon: Icons.lock_open_rounded,
+              color: t.orange),
+          const SizedBox(height: 12),
+        ],
+        const SectionHeader('Inference'),
+        AppGroup(children: [
+          _inferenceModeRow(),
+          _sliderRow(
+            setting: 'temperature',
+            title: 'Temperature',
+            value: ((_drafts['temperature'] ??
+                        _settings!['temperature']) as num?)
+                    ?.toDouble() ??
+                0.7,
+            min: 0,
+            max: 2,
+            divisions: 20,
+            format: (v) => v.toStringAsFixed(1),
+            toValue: (v) => (v * 10).round() / 10,
+          ),
+          _stepSlider(
+            setting: 'maxTokens',
+            title: 'Max tokens',
+            steps: _steps('maxTokensSteps', const [512, 1024, 2048, 4096]),
+          ),
+          _stepSlider(
+            setting: 'contextSize',
+            title: 'Context size',
+            steps: _steps('contextSizeSteps', const [512, 1024, 2048, 4096]),
+            caption: 'Refused while a model is loaded or generating.',
+          ),
+          _textRow(
+            setting: 'globalSystemPrompt',
+            title: 'System prompt',
+            controller: _promptController,
+            maxLines: 4,
+          ),
+          _textRow(
+            setting: 'stopSequences',
+            title: 'Stop sequences',
+            hint: 'One per line',
+            controller: _stopController,
+            maxLines: 3,
+            fromText: (text) => text
+                .split('\n')
+                .map((line) => line.trim())
+                .where((line) => line.isNotEmpty)
+                .toList(),
+          ),
+        ]),
+        const SizedBox(height: 16),
+        const SectionHeader('Performance & images'),
+        AppGroup(children: [
+          _liteRtModeTile(),
+          _sliderRow(
+            setting: 'imageSteps',
+            title: 'Image steps',
+            value: ((_drafts['imageSteps'] ?? _settings!['imageSteps']) as num?)
+                    ?.toDouble() ??
+                1,
+            min: 1,
+            max: 50,
+            divisions: 49,
+            format: (v) => '${v.round()}',
+            toValue: (v) => v.round(),
+          ),
+          _imageSizeRow(),
+          _switchRow('imageGenForceCpu', 'Force CPU for images',
+              'Skip the GPU for Stable Diffusion', Icons.memory_rounded),
+        ]),
+        const SizedBox(height: 16),
+        const SectionHeader('Mesh'),
+        AppGroup(children: [
+          _switchRow('mesh.autoconnect', 'Autoconnect',
+              'Join nearby devices automatically', Icons.sync_rounded),
+          _preferredMasterRow(),
+        ]),
+        const SizedBox(height: 8),
+      ],
     );
   }
 }

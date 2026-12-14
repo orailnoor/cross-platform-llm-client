@@ -11,6 +11,8 @@ import 'package:flutter/services.dart' show rootBundle;
 import '../controllers/settings_controller.dart';
 import '../core/constants.dart';
 import 'inference_service.dart';
+import 'mesh/mesh_logic.dart';
+import 'mesh_service.dart';
 import 'system_ai_service.dart';
 
 class OpenAiServerService {
@@ -172,6 +174,7 @@ class OpenAiServerService {
     final hasModel = inference.isModelLoaded.value;
     final systemAi = _systemAi;
     final systemReady = _systemAiReady;
+    final meshModels = _meshModels;
     await _json(request, {
       'object': 'list',
       'data': [
@@ -189,8 +192,50 @@ class OpenAiServerService {
             'created': DateTime.now().millisecondsSinceEpoch ~/ 1000,
             'owned_by': 'system',
           },
+        for (final m in meshModels)
+          {
+            'id': _meshModelId(m),
+            'object': 'model',
+            'created': DateTime.now().millisecondsSinceEpoch ~/ 1000,
+            'owned_by': 'mesh:${m.nodeName}',
+          },
       ],
     });
+  }
+
+  // ── Mesh-hosted models ───────────────────────────────────────────────
+
+  MeshClusterService? get _mesh =>
+      Get.isRegistered<MeshClusterService>()
+          ? Get.find<MeshClusterService>()
+          : null;
+
+  /// Models other mesh devices currently offer, so clients of this server
+  /// (OpenCode, the web client, SDKs) can use them too.
+  List<MeshHostedModel> get _meshModels {
+    final mesh = _mesh;
+    if (mesh == null || !mesh.clusterEnabled.value) {
+      return const <MeshHostedModel>[];
+    }
+    return mesh.hostedModels.where((m) => !m.isLocal).toList();
+  }
+
+  static const _meshGgufPrefix = 'mesh:gguf:';
+  static const _meshSystemPrefix = 'mesh:system:';
+
+  /// Stable OpenAI-style id for a model hosted on another mesh device.
+  String _meshModelId(MeshHostedModel m) =>
+      '${m.isSystem ? _meshSystemPrefix : _meshGgufPrefix}${m.modelName}';
+
+  bool _isMeshModelId(String? id) =>
+      id != null &&
+      (id.startsWith(_meshGgufPrefix) || id.startsWith(_meshSystemPrefix));
+
+  MeshHostedModel? _findMeshModel(String id) {
+    for (final m in _meshModels) {
+      if (_meshModelId(m) == id) return m;
+    }
+    return null;
   }
 
   // ── System AI (Gemini Nano / Apple Intelligence) ─────────────────────
@@ -242,9 +287,11 @@ class OpenAiServerService {
     await response.close();
   }
 
-  Future<void> _handleCapabilities(HttpRequest request) async {    final inference = Get.find<InferenceService>();
+  Future<void> _handleCapabilities(HttpRequest request) async {
+    final inference = Get.find<InferenceService>();
     final hasModel = inference.isModelLoaded.value;
     final isLiteRt = hasModel && inference.loadedModelRuntime.value == 'litert';
+    final meshModels = _meshModels;
     await _json(request, {
       'server': 'AI Chat Local OpenAI API',
       'running': true,
@@ -252,12 +299,14 @@ class OpenAiServerService {
       'runtime': inference.loadedModelRuntime.value,
       'requires_litert': false,
       'capabilities': {
-        'text': hasModel,
+        'text': hasModel || meshModels.isNotEmpty,
         'image': isLiteRt && inference.isVisionLoaded.value,
         'audio': isLiteRt,
-        'streaming': hasModel,
+        'streaming': hasModel || meshModels.isNotEmpty,
         'gguf': hasModel && !isLiteRt,
+        'mesh': meshModels.isNotEmpty,
       },
+      'mesh_models': [for (final m in meshModels) _meshModelId(m)],
       'system_model': _systemAiReady ? _systemModelId : null,
     });
   }
@@ -266,6 +315,11 @@ class OpenAiServerService {
     final inference = Get.find<InferenceService>();
     final body = await _readJson(request);
     final requestedModel = (body['model'] as String?)?.trim();
+    // A model hosted on another mesh device: forward the prompt there.
+    if (_isMeshModelId(requestedModel)) {
+      await _handleMeshChatCompletions(request, body, requestedModel!);
+      return;
+    }
     final systemAi = _systemAi;
     // The built-in model serves the request when the client names it, or
     // when no GGUF is loaded but Gemini Nano / Apple Intelligence is ready.
@@ -327,6 +381,118 @@ class OpenAiServerService {
     }
   }
 
+  /// Serves a chat completion from a model hosted on another mesh device,
+  /// routed through this device's mesh link (`mesh.generateRemoteTo`).
+  Future<void> _handleMeshChatCompletions(
+    HttpRequest request,
+    Map<String, dynamic> body,
+    String modelId,
+  ) async {
+    final mesh = _mesh;
+    if (mesh == null || !mesh.clusterEnabled.value) {
+      await _json(request, {'error': 'The device mesh is turned off'},
+          status: HttpStatus.serviceUnavailable);
+      return;
+    }
+    final hosted = _findMeshModel(modelId);
+    if (hosted == null) {
+      await _json(
+          request,
+          {'error': 'Model is not hosted in the mesh right now: $modelId'},
+          status: HttpStatus.notFound);
+      return;
+    }
+    final tempFiles = <File>[];
+    try {
+      final parsed = await _parseChatRequest(body, tempFiles);
+      if (parsed.error != null) {
+        await _json(request, {'error': parsed.error},
+            status: HttpStatus.badRequest);
+        return;
+      }
+      if (parsed.imagePath != null || parsed.audioPath != null) {
+        await _json(
+            request,
+            {'error': 'Attachments are not supported for mesh-hosted models'},
+            status: HttpStatus.badRequest);
+        return;
+      }
+      final maxTokens = _maxTokens(body);
+      if (body['stream'] == true) {
+        await _streamMeshChatResponse(
+            request, mesh, hosted, modelId, parsed, maxTokens);
+      } else {
+        final text = await mesh.generateRemoteTo(
+          nodeId: hosted.nodeId,
+          systemMode: hosted.isSystem,
+          modelName: hosted.modelName,
+          prompt: parsed.prompt,
+          systemPrompt: parsed.systemPrompt,
+          conversationHistory: parsed.history,
+          maxTokens: maxTokens,
+        );
+        await _json(request, _chatResponse(modelId, text));
+      }
+    } catch (e) {
+      await _json(request, {'error': '$e'},
+          status: HttpStatus.badGateway);
+    } finally {
+      await _deleteFiles(tempFiles);
+    }
+  }
+
+  Future<void> _streamMeshChatResponse(
+    HttpRequest request,
+    MeshClusterService mesh,
+    MeshHostedModel hosted,
+    String modelId,
+    _ParsedChatRequest parsed,
+    int? maxTokens,
+  ) async {
+    final response = request.response;
+    _addCorsHeaders(response);
+    final id = 'chatcmpl-${_id()}';
+    final created = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    var emitted = false;
+    final sse = await _SseStream.open(response, onDisconnect: () {});
+    void emit(String token) {
+      emitted = true;
+      sse.event({
+        'id': id,
+        'object': 'chat.completion.chunk',
+        'created': created,
+        'model': modelId,
+        'choices': [
+          {
+            'index': 0,
+            'delta': {'content': token},
+            'finish_reason': null,
+          }
+        ],
+      });
+    }
+
+    try {
+      final result = await mesh.generateRemoteTo(
+        nodeId: hosted.nodeId,
+        systemMode: hosted.isSystem,
+        modelName: hosted.modelName,
+        prompt: parsed.prompt,
+        systemPrompt: parsed.systemPrompt,
+        conversationHistory: parsed.history,
+        maxTokens: maxTokens,
+        onToken: emit,
+      );
+      if (!emitted && result.isNotEmpty) emit(result);
+      sse.raw('data: [DONE]\n\n');
+    } catch (e) {
+      sse.event({
+        'error': {'message': '$e', 'type': 'mesh_error'}
+      });
+    }
+    await sse.close();
+  }
+
   /// Serves a chat completion with the platform's built-in model
   /// (Gemini Nano on Android, Apple Intelligence on Apple devices).
   Future<void> _handleSystemChatCompletions(
@@ -334,8 +500,11 @@ class OpenAiServerService {
     Map<String, dynamic> body,
     SystemAiService system,
   ) async {
-    final availability =
-        system.availability.value ?? await system.refreshAvailability();
+    var availability = system.availability.value;
+    // A cached "unavailable" may be stale (the model was installed since).
+    if (availability == null || !availability.available) {
+      availability = await system.refreshAvailability();
+    }
     if (!availability.available) {
       await _json(request, {'error': availability.label},
           status: HttpStatus.serviceUnavailable);

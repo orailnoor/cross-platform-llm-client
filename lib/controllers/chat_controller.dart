@@ -735,8 +735,6 @@ class ChatController extends GetxController {
         if (localImage.isModelLoaded.value) {
           // Local image generation
           final settings = Get.find<SettingsController>();
-          final imageNotifications =
-              Get.find<ImageGenerationNotificationService>();
           final steps = _hive.getSetting<int>(AppConstants.keyImageSteps,
                   defaultValue: AppConstants.defaultImageSteps) ??
               AppConstants.defaultImageSteps;
@@ -749,77 +747,24 @@ class ChatController extends GetxController {
                   .split(' ')
                   .first
                   .toUpperCase();
-          imageGenStep.value = 0;
-          imageGenTotal.value = steps;
-          imageGenEstimatedSecs.value = 0;
-          imageGenStartTime.value = DateTime.now();
-          imageGenDecoding.value = false;
-          await imageNotifications.start(
+          print('[ChatController] Starting image generation for: $text');
+          rawResponse = await _runImageGeneration(
+            generationId: generationId,
             modelName: localImage.loadedModelName.value,
-            backend: backendLabel,
+            backendLabel: backendLabel,
             steps: steps,
             sizeLabel: sizeLabel,
-          );
-          print('[ChatController] Starting image generation for: $text');
-          final pngBytes = await localImage.generateImage(
-            prompt: text,
-            onProgress: (step, total) {
-              if (generationId != _generationSerial) return;
-              print(
-                  '[ChatController] Progress callback: step=$step, total=$total');
-              imageGenStep.value = step;
-              imageGenTotal.value = total;
-              if (step >= total && total > 0) {
-                imageGenDecoding.value = true;
-                print(
-                    '[ChatController] Sampling complete, VAE decode in progress');
-                imageNotifications.decoding();
-              }
-              if (step > 0 && total > 0 && step < total) {
-                final start = imageGenStartTime.value;
-                if (start != null) {
-                  final elapsed =
-                      DateTime.now().difference(start).inMilliseconds;
-                  final avgMsPerStep = elapsed / step;
-                  final remainingSteps = total - step;
-                  imageGenEstimatedSecs.value =
-                      (avgMsPerStep * remainingSteps / 1000).ceil();
-                }
-              }
-              imageNotifications.update(
-                step: step,
-                total: total,
-                etaSeconds: imageGenEstimatedSecs.value,
-                elapsedSeconds: imageGenStartTime.value == null
-                    ? 0
-                    : DateTime.now()
-                        .difference(imageGenStartTime.value!)
-                        .inSeconds,
-              );
-              _scrollToBottom();
+            failureText: () {
+              final reason = localImage.lastFailureReason;
+              return reason != null
+                  ? '⏳ $reason'
+                  : '❌ Local image generation failed.';
             },
+            generate: (onProgress) => localImage.generateImage(
+              prompt: text,
+              onProgress: onProgress,
+            ),
           );
-          // Calculate total generation time
-          final genDurationMs = imageGenStartTime.value != null
-              ? DateTime.now()
-                  .difference(imageGenStartTime.value!)
-                  .inMilliseconds
-              : null;
-          print(
-              '[ChatController] generateImage returned, bytes=${pngBytes?.length}, duration=${genDurationMs}ms');
-
-          // A stopped job must not post a completed/failed notification.
-          if (generationId != _generationSerial) return;
-          if (pngBytes != null) {
-            await imageNotifications.complete(durationMs: genDurationMs ?? 0);
-            rawResponse = '[IMAGE_BASE64]${base64Encode(pngBytes)}';
-          } else {
-            await imageNotifications.failed();
-            final reason = localImage.lastFailureReason;
-            rawResponse = reason != null
-                ? '⏳ $reason'
-                : '❌ Local image generation failed.';
-          }
         } else {
           final inference = Get.find<InferenceService>();
 
@@ -878,6 +823,25 @@ class ChatController extends GetxController {
           rawResponse =
               '⚠️ Attachments are not supported when chatting with a model '
               'on another device.';
+        } else if (settings.meshModelIsImage.value) {
+          // A Stable Diffusion model hosted elsewhere: generate the image
+          // there and stream progress back, then show it like a local one.
+          print('[ChatController] Starting mesh image generation for: $text');
+          rawResponse = await _runImageGeneration(
+            generationId: generationId,
+            modelName: settings.meshModelName.value,
+            backendLabel: 'Mesh',
+            // The host decides steps/size; 0 keeps the meter indeterminate
+            // until its first progress update arrives.
+            steps: 0,
+            sizeLabel: 'Host settings',
+            generate: (onProgress) => mesh.generateImageRemoteTo(
+              nodeId: settings.meshModelNodeId.value,
+              modelName: settings.meshModelName.value,
+              prompt: effectiveText,
+              onProgress: onProgress,
+            ),
+          );
         } else {
           rawResponse = await mesh.generateRemoteTo(
             nodeId: settings.meshModelNodeId.value,
@@ -1052,6 +1016,84 @@ class ChatController extends GetxController {
       isLoading.value = false;
       _scrollToBottom();
     }
+  }
+
+  /// Runs one image generation (local or on a mesh device) with the shared
+  /// progress meter and system notification. Returns the assistant response:
+  /// `[IMAGE_BASE64]…` on success, a readable failure text otherwise.
+  Future<String> _runImageGeneration({
+    required int generationId,
+    required String modelName,
+    required String backendLabel,
+    required int steps,
+    required String sizeLabel,
+    required Future<Uint8List?> Function(void Function(int, int)) generate,
+    String Function()? failureText,
+  }) async {
+    final imageNotifications = Get.find<ImageGenerationNotificationService>();
+    imageGenStep.value = 0;
+    imageGenTotal.value = steps;
+    imageGenEstimatedSecs.value = 0;
+    imageGenStartTime.value = DateTime.now();
+    imageGenDecoding.value = false;
+    await imageNotifications.start(
+      modelName: modelName,
+      backend: backendLabel,
+      steps: steps,
+      sizeLabel: sizeLabel,
+    );
+    Uint8List? pngBytes;
+    try {
+      pngBytes = await generate((step, total) {
+        if (generationId != _generationSerial) return;
+        print('[ChatController] Progress callback: step=$step, total=$total');
+        imageGenStep.value = step;
+        imageGenTotal.value = total;
+        if (step >= total && total > 0) {
+          imageGenDecoding.value = true;
+          print(
+              '[ChatController] Sampling complete, VAE decode in progress');
+          imageNotifications.decoding();
+        }
+        if (step > 0 && total > 0 && step < total) {
+          final start = imageGenStartTime.value;
+          if (start != null) {
+            final elapsed = DateTime.now().difference(start).inMilliseconds;
+            final avgMsPerStep = elapsed / step;
+            final remainingSteps = total - step;
+            imageGenEstimatedSecs.value =
+                (avgMsPerStep * remainingSteps / 1000).ceil();
+          }
+        }
+        imageNotifications.update(
+          step: step,
+          total: total,
+          etaSeconds: imageGenEstimatedSecs.value,
+          elapsedSeconds: imageGenStartTime.value == null
+              ? 0
+              : DateTime.now().difference(imageGenStartTime.value!).inSeconds,
+        );
+        _scrollToBottom();
+      });
+    } catch (e) {
+      if (generationId == _generationSerial) await imageNotifications.failed();
+      rethrow;
+    }
+    // Calculate total generation time
+    final genDurationMs = imageGenStartTime.value != null
+        ? DateTime.now().difference(imageGenStartTime.value!).inMilliseconds
+        : null;
+    print(
+        '[ChatController] image generation returned, bytes=${pngBytes?.length}, duration=${genDurationMs}ms');
+
+    // A stopped job must not post a completed/failed notification.
+    if (generationId != _generationSerial) return '';
+    if (pngBytes != null) {
+      await imageNotifications.complete(durationMs: genDurationMs ?? 0);
+      return '[IMAGE_BASE64]${base64Encode(pngBytes)}';
+    }
+    await imageNotifications.failed();
+    return failureText?.call() ?? '❌ Image generation failed.';
   }
 
   void stopGenerating() {

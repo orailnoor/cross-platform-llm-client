@@ -29,6 +29,7 @@ class SettingsController extends GetxController {
   final meshModelNodeName = ''.obs;
   final meshModelName = ''.obs;
   final meshModelIsSystem = false.obs;
+  final meshModelIsImage = false.obs;
   final cloudProvider = 'openrouter'.obs;
   final openaiKey = ''.obs;
   final anthropicKey = ''.obs;
@@ -181,6 +182,8 @@ class SettingsController extends GetxController {
     meshModelName.value = _hive.getSetting<String>('mesh_model_name') ?? '';
     meshModelIsSystem.value =
         _hive.getSetting<bool>('mesh_model_system') ?? false;
+    meshModelIsImage.value =
+        _hive.getSetting<bool>('mesh_model_image') ?? false;
     cloudProvider.value = _hive.getSetting(AppConstants.keyCloudProvider,
             defaultValue: 'openrouter') ??
         'openrouter';
@@ -384,21 +387,25 @@ class SettingsController extends GetxController {
   }
 
   /// Points chat at a model hosted by another mesh device and switches the
-  /// inference mode to 'mesh'.
+  /// inference mode to 'mesh'. [isImage] marks a Stable Diffusion model so
+  /// chat routes the prompt to remote image generation instead.
   Future<void> selectMeshModel({
     required String nodeId,
     required String nodeName,
     required String modelName,
     required bool isSystem,
+    bool isImage = false,
   }) async {
     meshModelNodeId.value = nodeId;
     meshModelNodeName.value = nodeName;
     meshModelName.value = modelName;
     meshModelIsSystem.value = isSystem;
+    meshModelIsImage.value = isImage;
     await _hive.setSetting('mesh_model_node', nodeId);
     await _hive.setSetting('mesh_model_node_name', nodeName);
     await _hive.setSetting('mesh_model_name', modelName);
     await _hive.setSetting('mesh_model_system', isSystem);
+    await _hive.setSetting('mesh_model_image', isImage);
     await setInferenceMode('mesh');
   }
 
@@ -697,8 +704,9 @@ class SettingsController extends GetxController {
   }
 
   /// One stop sequence per line. Escapes like `\n` are allowed so a stop
-  /// string can include a newline (e.g. `\nUser:`).
-  Future<void> setStopSequences(String text) async {
+  /// string can include a newline (e.g. `\nUser:`). [quiet] suppresses the
+  /// confirmation toast (used when a mesh peer changed the setting remotely).
+  Future<void> setStopSequences(String text, {bool quiet = false}) async {
     final list = text
         .split('\n')
         .map((l) => l.replaceAll(r'\n', '\n').replaceAll(r'\t', '\t'))
@@ -709,12 +717,14 @@ class SettingsController extends GetxController {
     stopSequencesController.text =
         text.split('\n').where((l) => l.trim().isNotEmpty).take(8).join('\n');
     await _hive.setSetting(AppConstants.keyStopSequences, list);
-    showToast(
-        'Saved',
-        list.isEmpty
-            ? 'Stop sequences cleared.'
-            : '${list.length} stop sequence(s) saved.',
-        tone: ToastTone.success);
+    if (!quiet) {
+      showToast(
+          'Saved',
+          list.isEmpty
+              ? 'Stop sequences cleared.'
+              : '${list.length} stop sequence(s) saved.',
+          tone: ToastTone.success);
+    }
   }
 
   Future<void> setGlobalSystemPrompt(String prompt) async {

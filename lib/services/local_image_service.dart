@@ -14,8 +14,17 @@ import 'sd_isolate_processor.dart';
 class LocalImageService extends GetxService {
   final HiveService _hive = Get.find<HiveService>();
 
+  /// Stable Diffusion only runs natively on Android (FFI) and iOS (method
+  /// channel). Desktop and web can neither load nor generate image models,
+  /// so they must never be advertised as image hosts.
+  static bool get canHostImage => Platform.isAndroid || Platform.isIOS;
+
   final isModelLoaded = false.obs;
   final isLoadingModel = false.obs;
+
+  /// Whether the loaded model uses TAESD for fast VAE decoding. Advertised to
+  /// mesh peers so they can show what the host runs.
+  final taesdAvailable = false.obs;
 
   /// Name of the model currently being loaded (empty when idle), so the
   /// Models screen can show progress on the right card.
@@ -152,6 +161,7 @@ class LocalImageService extends GetxService {
       loadingModelName.value = modelName ?? modelPath.split('/').last;
       isLoadingModel.value = true;
       progress.value = 0.0;
+      taesdAvailable.value = false;
 
       print('[LocalImageService] loadModel called with path: $modelPath');
       if (taesdPath != null) {
@@ -189,6 +199,7 @@ class LocalImageService extends GetxService {
             isModelLoaded.value = true;
             isLoadingModel.value = false;
             loadedModelName.value = modelName ?? modelPath.split('/').last;
+            taesdAvailable.value = taesdPath != null;
             await _hive.setSetting(AppConstants.keyImageModelPath, modelPath);
             await _hive.setSetting(
                 AppConstants.keyImageModelName, loadedModelName.value);
@@ -217,6 +228,7 @@ class LocalImageService extends GetxService {
           isModelLoaded.value = true;
           isLoadingModel.value = false;
           loadedModelName.value = modelName ?? modelPath.split('/').last;
+          taesdAvailable.value = taesdPath != null;
           await _hive.setSetting(AppConstants.keyImageModelPath, modelPath);
           await _hive.setSetting(
               AppConstants.keyImageModelName, loadedModelName.value);
@@ -299,6 +311,7 @@ class LocalImageService extends GetxService {
         isModelLoaded.value = true;
         isLoadingModel.value = false;
         loadedModelName.value = modelName ?? modelPath.split('/').last;
+        taesdAvailable.value = taesdPath != null;
         await _hive.setSetting(AppConstants.keyImageModelPath, modelPath);
         await _hive.setSetting(
             AppConstants.keyImageModelName, loadedModelName.value);
@@ -341,6 +354,7 @@ class LocalImageService extends GetxService {
     isModelLoaded.value = false;
     loadedModelName.value = '';
     latestLog.value = '';
+    taesdAvailable.value = false;
     if (Platform.isIOS) {
       if (currentBackend.value == Backend.metal) {
         const coreMlChannel = MethodChannel('coreml_stable_diffusion');

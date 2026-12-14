@@ -18,6 +18,7 @@ import 'package:get/get.dart';
 import 'package:llama_flutter_android/llama_flutter_android.dart';
 
 import '../core/constants.dart';
+import '../core/platform_caps.dart';
 import '../core/ui.dart';
 import 'app_log_service.dart';
 import 'hive_service.dart';
@@ -186,7 +187,8 @@ class ClusterService extends GetxService {
           Platform.isWindows);
 
   /// Linux & Windows desktop share the native plm_bridge engine.
-  static bool get isDesktopBridge => Platform.isLinux || Platform.isWindows;
+  static bool get isDesktopBridge =>
+      PlatformCaps.usesDesktopClusterBridge(PlatformCaps.current);
 
   /// iOS can't stop the worker without closing the app.
   static bool get workerStopsWithApp => !kIsWeb && Platform.isIOS;
@@ -471,6 +473,12 @@ class ClusterService extends GetxService {
   }
 
   Future<void> refreshLocalMetrics() async {
+    // `df` is a POSIX tool: no process can be spawned on iOS, and Windows
+    // has no df. Leave the figure unknown instead of paying a failing call.
+    if (!PlatformCaps.canRunPosixTools(PlatformCaps.current)) {
+      freeStorageBytes.value = null;
+      return;
+    }
     try {
       final result = await Process.run('df', ['-k', Directory.current.path],
           runInShell: false);
@@ -504,6 +512,13 @@ class ClusterService extends GetxService {
 
   Future<void> setRole(ClusterRole next) async {
     if (next == role) return;
+    if (next == ClusterRole.master && !canBeMaster) {
+      showToast(
+          'Not on this device',
+          'This device can share its compute as a worker, but cannot host a '
+              'model split. Use a phone or PC as the master.');
+      return;
+    }
     if (next != ClusterRole.worker && role == ClusterRole.worker) {
       if (workerStopsWithApp) {
         showToast(
@@ -577,6 +592,7 @@ class ClusterService extends GetxService {
     _workerRequested.value = true;
     worker.value = const ClusterWorkerStatus(state: 'starting');
     await LlamaCluster.startWorker();
+    _stillSharingNotified = false;
     _watchWorker();
   }
 
@@ -588,10 +604,37 @@ class ClusterService extends GetxService {
       worker.value = const ClusterWorkerStatus(state: 'stopped');
       return;
     }
+    if (workerStopsWithApp) {
+      // iOS can't stop the worker inside a running app (the plugin answers
+      // IOS_STOP). Keep the honest "still running" status and tell the user
+      // instead of throwing into the mesh callers.
+      final status = worker.value;
+      if ((status.running || status.starting) && !_stillSharingNotified) {
+        _stillSharingNotified = true;
+        worker.value = ClusterWorkerStatus(
+          state: status.state,
+          error: status.error,
+          peer: status.peer,
+          heldMb: status.heldMb,
+          ramMb: status.ramMb,
+          bandwidth: status.bandwidth,
+          throttled: status.throttled,
+          batteryUnrestricted: status.batteryUnrestricted,
+          id: status.id,
+        );
+        showToast(
+            'Still sharing', 'Close PrivateLM to stop sharing this device.');
+      }
+      return;
+    }
     await LlamaCluster.stopWorker();
     await Future.delayed(const Duration(milliseconds: 600));
     await refreshWorkerStatus();
   }
+
+  /// True once the iOS "close the app to stop sharing" hint was shown for the
+  /// current worker run, so mesh call sites can't stack the same toast.
+  bool _stillSharingNotified = false;
 
   /// Follows the worker service (its own process) while it runs: whether a
   /// master is connected and how much it holds.
@@ -712,6 +755,18 @@ class ClusterService extends GetxService {
   }
 
   Future<String?> addFound(ClusterWorker w) => addManual(w.endpoint);
+
+  /// Re-points a saved worker at a new address after its device moved to
+  /// another network (new Wi-Fi, hotspot, VPN). Keeps the worker's metadata.
+  /// Returns true when the address actually changed.
+  Future<bool> moveWorker(ClusterWorker worker, String host, int port) async {
+    if (worker.endpoint == '$host:$port') return false;
+    final i = workers.indexWhere((w) => w.endpoint == worker.endpoint);
+    if (i < 0) return false;
+    workers[i] = worker.movedTo(host, port);
+    await _save();
+    return true;
+  }
 
   /// Finds saved workers that no longer answer at their address (they moved
   /// to another Wi-Fi, a hotspot, or got a new IP) by their device ID on
@@ -860,6 +915,25 @@ class ClusterService extends GetxService {
   Future<int> applyForNextLoad(String modelPath, {String? modelName}) async {
     split.clear();
     if (!isSupported) return 0;
+    if (!canBeMaster) {
+      // iPad/iPhone can lend compute as a worker but cannot host a split:
+      // never hand the native engine a worker list it answers with IOS_MASTER.
+      // Load locally instead, with one clear explanation.
+      if (enabled.value && workers.isNotEmpty) {
+        Get.find<AppLogService>().info(
+            '[Cluster] This device cannot host a split model; loading locally');
+        if (!_noMasterNoticeShown) {
+          _noMasterNoticeShown = true;
+          showToast(
+              'Running on this device only',
+              'This device can share its compute as a worker, but cannot host '
+                  'a model split. The model runs here, without the paired '
+                  'devices.');
+        }
+      }
+      await _clearCluster();
+      return 0;
+    }
     if (!enabled.value || workers.isEmpty) {
       await _clearCluster();
       return 0;
@@ -1157,6 +1231,10 @@ class ClusterService extends GetxService {
   /// (desktop has no per-buffer log to read back, so the plan is the source
   /// of truth for the UI).
   List<({String endpoint, double mb})> _lastPlan = const [];
+
+  /// One-time explanation when a device that can't master still has the mesh
+  /// on: it loads locally instead of handing the engine a split it rejects.
+  bool _noMasterNoticeShown = false;
 
   Future<void> refreshSplit(String modelPath) async {
     final fileMb = await File(modelPath).length() / (1024 * 1024);
