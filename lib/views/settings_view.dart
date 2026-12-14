@@ -14,6 +14,8 @@ import '../services/device_info_native.dart' as platform_info;
 import '../ffi/sd_ffi_bindings.dart';
 import '../services/cluster_service.dart';
 import '../services/agent_mesh_service.dart';
+import '../services/node_background_service.dart';
+import '../services/shizuku_service.dart';
 import '../models/agent_mesh_host.dart';
 import 'cluster_view.dart';
 import 'resources_view.dart';
@@ -144,6 +146,10 @@ class SettingsView extends GetView<SettingsController> {
                   onTap: () => Get.to(() => const ResourcesView()),
                 ),
             ]),
+            if (ShizukuService.isSupported) ...[
+              const SectionHeader('Background & Shizuku'),
+              _buildBackgroundGroup(context),
+            ],
             const SectionHeader('About'),
             AppGroup(dividerIndent: 60, children: [
               if (showUpdates) _buildUpdatesRow(context),
@@ -1032,6 +1038,150 @@ class SettingsView extends GetView<SettingsController> {
         ]),
       ),
     ]);
+  }
+
+  // ── Background & Shizuku ───────────────────────────────────────────────
+
+  Widget _buildBackgroundGroup(BuildContext context) {
+    final t = AppTokens.of(context);
+    final shizuku = Get.find<ShizukuService>();
+    final node = Get.find<NodeBackgroundService>();
+    final installed = shizuku.isInstalled.value;
+    final running = shizuku.isRunning.value;
+    final permitted = shizuku.hasPermission.value;
+    final status = running
+        ? (permitted ? 'Ready' : 'No permission')
+        : (installed ? 'Not running' : 'Not installed');
+    final statusColor =
+        permitted ? t.green : (installed || running ? t.orange : null);
+
+    return AppGroup(dividerIndent: 60, children: [
+      AppRow(
+        icon: Icons.extension_rounded,
+        title: 'Shizuku',
+        subtitle: 'Shell access for background work and permission automation',
+        trailing: AppTag(status, color: statusColor),
+        chevron: running && !permitted,
+        onTap: _requestShizukuPermission,
+      ),
+      AppRow(
+        icon: Icons.notifications_active_outlined,
+        title: 'Run node in background',
+        subtitle: 'Keeps the mesh node and API server alive while in background',
+        trailing: Switch(
+          value: node.enabled.value,
+          onChanged: _toggleNodeBackground,
+        ),
+        onTap: () => _toggleNodeBackground(!node.enabled.value),
+      ),
+      AppRow(
+        icon: Icons.verified_user_outlined,
+        title: 'Auto-grant permissions',
+        subtitle: 'Notifications, local network, microphone, storage, battery',
+        trailing: PillButton(
+          label: 'Apply',
+          onPressed: permitted ? _applyPrivilegedSetup : null,
+        ),
+        onTap: permitted ? _applyPrivilegedSetup : null,
+      ),
+      AppRow(
+        icon: Icons.restart_alt_rounded,
+        title: 'Watchdog',
+        subtitle: 'Restarts the app and node after Android kills it',
+        trailing: Switch(
+          value: shizuku.watchdogEnabled.value,
+          onChanged: permitted ? _toggleWatchdog : null,
+        ),
+        onTap: permitted
+            ? () => _toggleWatchdog(!shizuku.watchdogEnabled.value)
+            : null,
+      ),
+      if (!permitted)
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
+          child: Text(
+              running
+                  ? 'Grant Shizuku permission to automate permissions and enable the watchdog.'
+                  : 'Install and start Shizuku (wireless debugging or root) to use these features.',
+              style: t.small),
+        ),
+    ]);
+  }
+
+  Future<void> _requestShizukuPermission() async {
+    final shizuku = Get.find<ShizukuService>();
+    await shizuku.refresh();
+    if (!shizuku.isRunning.value) {
+      if (!shizuku.isInstalled.value) {
+        showToast('Shizuku', 'Install Shizuku first (shizuku.rikka.app).',
+            tone: ToastTone.warning);
+      } else {
+        showToast(
+            'Shizuku', 'Start Shizuku first (wireless debugging or root).',
+            tone: ToastTone.warning);
+      }
+      return;
+    }
+    final status = await shizuku.requestPermission();
+    switch (status) {
+      case ShizukuPermissionStatus.granted:
+        showToast('Shizuku', 'Permission granted.', tone: ToastTone.success);
+      case ShizukuPermissionStatus.rationale:
+        showToast('Shizuku', 'Allow Shizuku access in the dialog to continue.',
+            tone: ToastTone.warning);
+      case ShizukuPermissionStatus.denied:
+        showToast('Shizuku', 'Permission denied.', tone: ToastTone.error);
+      case ShizukuPermissionStatus.unavailable:
+        showToast('Shizuku', 'Shizuku is not available.',
+            tone: ToastTone.warning);
+    }
+  }
+
+  Future<void> _toggleNodeBackground(bool value) async {
+    final node = Get.find<NodeBackgroundService>();
+    if (value) {
+      final started = await node.start();
+      showToast(
+          'Background node',
+          started
+              ? 'The node keeps running while the app is in background.'
+              : 'Could not start the background service.',
+          tone: started ? ToastTone.success : ToastTone.error);
+    } else {
+      await node.stop();
+      showToast('Background node', 'Background node stopped.');
+    }
+  }
+
+  Future<void> _applyPrivilegedSetup() async {
+    final shizuku = Get.find<ShizukuService>();
+    final report = await shizuku.applyPrivilegedSetup();
+    if (!report.shizukuReady) {
+      showToast('Shizuku', report.message ?? 'Shizuku is not ready.',
+          tone: ToastTone.warning);
+      return;
+    }
+    showToast(
+        'Permissions',
+        '${report.succeeded} of ${report.steps.length} applied. '
+            'The rest is already granted or not supported.',
+        tone: ToastTone.success);
+  }
+
+  Future<void> _toggleWatchdog(bool value) async {
+    final shizuku = Get.find<ShizukuService>();
+    if (!value) {
+      await shizuku.stopWatchdog();
+      showToast('Watchdog', 'Watchdog stopped.');
+      return;
+    }
+    final started = await shizuku.startWatchdog();
+    showToast(
+        'Watchdog',
+        started
+            ? 'The app restarts itself if Android kills it.'
+            : 'Could not start the watchdog. Is Shizuku permitted?',
+        tone: started ? ToastTone.success : ToastTone.error);
   }
 }
 

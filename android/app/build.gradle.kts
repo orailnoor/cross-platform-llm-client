@@ -100,6 +100,11 @@ dependencies {
     // Gemini Nano (AICore) access for the System AI inference mode.
     implementation("com.google.mlkit:genai-prompt:1.0.0-beta5")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+    // Shizuku: shell privileges via ADB/root for background work and
+    // permission automation. api brings the client, provider registers the
+    // binder ContentProvider declared in the manifest.
+    implementation("dev.rikka.shizuku:api:13.1.5")
+    implementation("dev.rikka.shizuku:provider:13.1.5")
 }
 
 flutter {

@@ -41,6 +41,7 @@ class MainActivity : FlutterActivity() {
     private val monitoredInAppDownloads = ConcurrentHashMap.newKeySet<Long>()
     private var multicastLock: WifiManager.MulticastLock? = null
     private var systemAiChannel: SystemAiChannel? = null
+    private var shizukuChannel: ShizukuChannel? = null
     private val localNetworkRequestCode = 4209
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -76,6 +77,7 @@ class MainActivity : FlutterActivity() {
         }
         importChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, importChannelName)
         systemAiChannel = SystemAiChannel(flutterEngine.dartExecutor.binaryMessenger)
+        shizukuChannel = ShizukuChannel(this, flutterEngine.dartExecutor.binaryMessenger)
         importChannel?.setMethodCallHandler { call, result ->
             when (call.method) {
                 "pickAndImportModel" -> {
@@ -266,6 +268,8 @@ class MainActivity : FlutterActivity() {
     override fun onDestroy() {
         systemAiChannel?.dispose()
         systemAiChannel = null
+        shizukuChannel?.dispose()
+        shizukuChannel = null
         multicastLock?.let { lock ->
             try {
                 if (lock.isHeld) lock.release()
