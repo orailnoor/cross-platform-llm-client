@@ -1220,9 +1220,24 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
           'Passcode mismatch with ${node.name}: both devices must use the '
           'same mesh passcode');
     }
-    final online = info != null ||
+    var online = info != null ||
         (rpc != null && await cluster.probeEndpoint(rpc));
     final previous = node.state;
+    // A peer that was online and misses one probe is often just busy (model
+    // generating) or on a Wi-Fi power-save hop. Retry once before counting
+    // an offline miss, so a slow answer does not look like a disconnect.
+    if (!online && previous == NodeState.online) {
+      await Future<void>.delayed(const Duration(milliseconds: 400));
+      final retry = await _fetchInfo(node.controlEndpoint);
+      if (retry != null && retry['unauthorized'] != true && !_sameGroup(retry)) {
+        // Different passcode group: reachable, but not ours.
+        online = true;
+      } else {
+        info = retry ?? info;
+        online = info != null ||
+            (rpc != null && await cluster.probeEndpoint(rpc));
+      }
+    }
     if (online) {
       _offlineMisses[node.id] = 0;
       if (previous == NodeState.offline) {

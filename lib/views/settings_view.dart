@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import '../controllers/settings_controller.dart';
@@ -594,9 +596,11 @@ class SettingsView extends GetView<SettingsController> {
     // saves something.
     Get.find<T3AgentService>().settingsRevision.value;
     final hive = Get.find<HiveService>();
+    final agent = Get.find<T3AgentService>();
     final url =
         (hive.getSetting<String>(AppConstants.keyT3ServerUrl) ?? '').trim();
-    return url;
+    if (url.isEmpty) return '';
+    return agent.isConnected.value ? 'Connected · $url' : url;
   }
 
   Widget _buildFontSizeRow(BuildContext context) {
@@ -1252,7 +1256,7 @@ class _T3SettingsSectionState extends State<_T3SettingsSection> {
     _model = TextEditingController(
       text: _hive.getSetting<String>(AppConstants.keyT3ModelId) ?? '',
     );
-    WidgetsBinding.instance.addPostFrameCallback((_) => _refreshConfig());
+    WidgetsBinding.instance.addPostFrameCallback((_) => _autoStart());
   }
 
   @override
@@ -1290,6 +1294,54 @@ class _T3SettingsSectionState extends State<_T3SettingsSection> {
     } catch (e) {
       if (!mounted) return;
       setState(() => _configError = '$e');
+    }
+  }
+
+  /// Connects (or searches when unconfigured) in the background as soon as
+  /// the page opens; nothing here blocks the UI.
+  Future<void> _autoStart() async {
+    if (!_agent.autoConnectEnabled) {
+      await _refreshConfig();
+      return;
+    }
+    if (_url.text.trim().isEmpty) {
+      await _searchNetwork(silent: true);
+      return;
+    }
+    if (_token.text.trim().isNotEmpty) {
+      unawaited(_agent.maybeAutoConnect());
+    }
+    await _refreshConfig();
+  }
+
+  /// Searches the LAN, fills and saves the URL, then refreshes the server
+  /// lists and applies defaults for empty launch settings.
+  Future<void> _searchNetwork({bool silent = false}) async {
+    if (_agent.discoveryState.value == 'searching') return;
+    final found = await _agent.discoverServers();
+    if (!mounted) return;
+    if (found.isEmpty) {
+      if (!silent) {
+        showToast('T3 Code', 'No T3 Code server found on this network.',
+            tone: ToastTone.warning);
+      }
+      return;
+    }
+    setState(() => _url.text = found.first);
+    await _persist();
+    if (_token.text.trim().isNotEmpty) {
+      unawaited(_agent.maybeAutoConnect());
+    }
+    await _refreshConfig();
+    if (!mounted) return;
+    final config = _config;
+    if (config != null) {
+      setState(() => _applyDefaults(config));
+      await _persist();
+    }
+    if (!silent) {
+      showToast('T3 Code', 'Found server at ${found.first}',
+          tone: ToastTone.success);
     }
   }
 
@@ -1410,6 +1462,31 @@ class _T3SettingsSectionState extends State<_T3SettingsSection> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text('Auto-connect', style: t.bodyStrong),
+                        const SizedBox(height: 2),
+                        Text(
+                          'Find and connect to the server in the background.',
+                          style: t.small,
+                        ),
+                      ],
+                    ),
+                  ),
+                  Switch(
+                    value: _agent.autoConnectEnabled,
+                    onChanged: (value) async {
+                      await _agent.setAutoConnect(value);
+                      if (mounted) setState(() {});
+                    },
+                  ),
+                ],
+              ),
+              const SizedBox(height: 14),
               AppField(
                 label: 'Server URL',
                 helper: 'The T3 Code server, e.g. http://192.168.1.149:3773',
@@ -1423,6 +1500,31 @@ class _T3SettingsSectionState extends State<_T3SettingsSection> {
                   ),
                 ),
               ),
+              const SizedBox(height: 10),
+              Obx(() {
+                final state = _agent.discoveryState.value;
+                final found = _agent.discoveredServers;
+                final searching = state == 'searching';
+                final text = searching
+                    ? 'Searching this network for a T3 server…'
+                    : state == 'found' && found.isNotEmpty
+                        ? 'Found: ${found.first}'
+                        : state == 'none'
+                            ? 'No T3 Code server found on this network.'
+                            : 'Scans Wi-Fi, LAN and Tailscale on port '
+                                '${T3AgentService.defaultPort}.';
+                return Row(
+                  children: [
+                    Expanded(child: Text(text, style: t.small)),
+                    const SizedBox(width: 12),
+                    PillButton(
+                      label: searching ? 'Searching…' : 'Search the network',
+                      icon: Icons.wifi_find_rounded,
+                      onPressed: searching ? null : () => _searchNetwork(),
+                    ),
+                  ],
+                );
+              }),
               const SizedBox(height: 14),
               AppField(
                 label: 'Access token',

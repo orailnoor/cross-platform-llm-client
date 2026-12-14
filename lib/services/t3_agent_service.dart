@@ -12,6 +12,8 @@ import 'hive_service.dart';
 import 'runtimes/runtime_engine.dart' show TrafficStats;
 import 't3_code_ws_io.dart' if (dart.library.html) 't3_code_ws_web.dart'
     as t3ws;
+import 't3_lan_interfaces_io.dart'
+    if (dart.library.html) 't3_lan_interfaces_web.dart' as t3lan;
 
 /// Channel to the T3 Code server.
 ///
@@ -100,18 +102,32 @@ class T3ServerConfig {
 /// T3 Code agent — runs the user's messages on a T3 Code server through its
 /// orchestration RPC.
 class T3AgentService extends GetxService {
-  T3AgentService({T3WsConnector? connectSocket, http.Client? httpClient})
-      : _connectSocket =
+  T3AgentService({
+    T3WsConnector? connectSocket,
+    http.Client? httpClient,
+    bool startAutomatically = true,
+  })  : _connectSocket =
             connectSocket ?? ((url) async => t3ws.RealT3WsChannel(url)),
         _http = httpClient ?? http.Client(),
-        _ownsHttpClient = httpClient == null;
+        _ownsHttpClient = httpClient == null,
+        _startAutomatically = startAutomatically;
 
   final T3WsConnector _connectSocket;
   final http.Client _http;
   final bool _ownsHttpClient;
+
+  /// Runs the startup auto-connect/discovery pass. Tests turn this off.
+  final bool _startAutomatically;
   final HiveService _hive = Get.find<HiveService>();
   final AppLogService _log = Get.find<AppLogService>();
   final _uuid = const Uuid();
+
+  /// Default port of the T3 Code server.
+  static const int defaultPort = 3773;
+
+  /// Per-host budget during LAN discovery; unreachable hosts must not stall
+  /// the scan.
+  static const Duration probeTimeout = Duration(milliseconds: 300);
 
   final status = 'disconnected'.obs; // 'connected', 'disconnected', 'resuming'
   final currentSessionTitle = ''.obs;
@@ -123,6 +139,12 @@ class T3AgentService extends GetxService {
 
   /// Bumped when the T3 settings in Hive change, so open UI can refresh.
   final settingsRevision = 0.obs;
+
+  /// Background LAN search state: 'idle', 'searching', 'found' or 'none'.
+  final discoveryState = 'idle'.obs;
+
+  /// Base URLs found by the last [discoverServers] run, best first.
+  final discoveredServers = <String>[].obs;
 
   void notifySettingsChanged() => settingsRevision.value++;
 
@@ -142,6 +164,8 @@ class T3AgentService extends GetxService {
 
   _T3WsRpc? _rpc;
   Future<void>? _connecting;
+  Future<List<String>>? _discovery;
+  DateTime? _lastAutoConnectAt;
   Object? _connectionToken;
   final List<_StreamSession> _sessions = [];
 
@@ -161,6 +185,7 @@ class T3AgentService extends GetxService {
   Timer? _sequenceWriteTimer;
 
   Timer? _reconnectTimer;
+  StreamSubscription? _settingsWatch;
   int _reconnectAttempts = 0;
   bool _disposed = false;
   bool _stopping = false;
@@ -184,6 +209,72 @@ class T3AgentService extends GetxService {
           .trim();
   String get modelId =>
       (_hive.getSetting<String>(AppConstants.keyT3ModelId) ?? '').trim();
+
+  /// Whether T3 connects in the background on its own. Default on.
+  bool get autoConnectEnabled =>
+      _hive.getSetting<bool>(AppConstants.keyT3AutoConnect) ?? true;
+
+  Future<void> setAutoConnect(bool value) async {
+    await _hive.setSetting(AppConstants.keyT3AutoConnect, value);
+    notifySettingsChanged();
+  }
+
+  @override
+  void onInit() {
+    super.onInit();
+    if (!_startAutomatically) return;
+    // The inference mode lives in Hive; watching the box lets the service
+    // connect when the user switches to T3 without touching the controller.
+    _settingsWatch = _hive.settingsBox.watch().listen((event) {
+      if (event.key == AppConstants.keyInferenceMode &&
+          event.value == 't3code') {
+        unawaited(_autoConnectForMode());
+      } else if ((event.key == AppConstants.keyT3ServerUrl ||
+              event.key == AppConstants.keyT3Token) &&
+          serverUrl.isNotEmpty &&
+          token.isNotEmpty) {
+        unawaited(maybeAutoConnect());
+      }
+    });
+    // Never block startup: discovery and the connection attempt run in the
+    // background and report through the observables above.
+    unawaited(_autoStartInBackground());
+  }
+
+  /// Connects (searching first when unconfigured) after T3 was selected.
+  Future<void> _autoConnectForMode() async {
+    try {
+      if (!autoConnectEnabled) return;
+      if (serverUrl.isEmpty) {
+        final found = await discoverAndSave();
+        if (found == null) return;
+      }
+      if (await maybeAutoConnect()) await ensureLaunchDefaults();
+    } catch (e) {
+      _log.warning('T3 Code mode auto-connect failed', details: e);
+    }
+  }
+
+  Future<void> _autoStartInBackground() async {
+    try {
+      if (!autoConnectEnabled) return;
+      if (serverUrl.isNotEmpty && token.isNotEmpty) {
+        if (await maybeAutoConnect()) await ensureLaunchDefaults();
+        return;
+      }
+      if (serverUrl.isNotEmpty) return; // Token missing: the user must add it.
+      // Only scan when T3 is actually the chosen inference mode, so local and
+      // cloud users do not get a LAN scan on every start.
+      final mode = _hive.getSetting<String>(AppConstants.keyInferenceMode);
+      if (mode != 't3code') return;
+      final found = await discoverAndSave();
+      if (found != null && token.isNotEmpty) {
+        if (await maybeAutoConnect()) await ensureLaunchDefaults();
+      }
+    } catch (e) {
+      _log.warning('T3 Code background start failed', details: e);
+    }
+  }
 
   int get cachedSequence {
     final threadId = cachedThreadId;
@@ -306,6 +397,31 @@ class T3AgentService extends GetxService {
     }
   }
 
+  /// Connects in the background when auto-connect is on and URL plus token
+  /// are configured. Returns whether a connection is open afterwards.
+  ///
+  /// Never throws: every caller is a UI or startup path. A failed attempt is
+  /// retried after a cooldown instead of on every rebuild.
+  Future<bool> maybeAutoConnect() async {
+    if (!autoConnectEnabled) return isConnected.value;
+    if (isConnected.value) return true;
+    if (serverUrl.isEmpty || token.isEmpty) return false;
+    if (status.value == 'resuming') return false;
+    final now = DateTime.now();
+    final last = _lastAutoConnectAt;
+    if (last != null && now.difference(last) < const Duration(seconds: 30)) {
+      return false;
+    }
+    _lastAutoConnectAt = now;
+    try {
+      await connect();
+      return isConnected.value;
+    } catch (e) {
+      _log.warning('T3 Code auto-connect failed', details: e);
+      return false;
+    }
+  }
+
   void _onSocketClosed([Object? token]) {
     if (token != null && !identical(token, _connectionToken)) return;
     if (_stopping || _disposed) return;
@@ -398,9 +514,9 @@ class T3AgentService extends GetxService {
 
   /// Base address without a trailing slash, with `http://` assumed when the
   /// user leaves the scheme out.
-  String get _endpointBase => _normalizeBase(serverUrl);
+  String get _endpointBase => normalizeServerUrl(serverUrl);
 
-  static String _normalizeBase(String raw) {
+  static String normalizeServerUrl(String raw) {
     final value = raw.trim();
     if (value.isEmpty) return '';
     final withScheme = RegExp(r'^[a-zA-Z][a-zA-Z0-9+.-]*://').hasMatch(value)
@@ -413,7 +529,7 @@ class T3AgentService extends GetxService {
   /// (https → wss, ws/wss as given).
   @visibleForTesting
   static Uri wsUrlFor(String serverUrl, String ticket) {
-    final base = _normalizeBase(serverUrl);
+    final base = normalizeServerUrl(serverUrl);
     final parsed = Uri.parse(base);
     final scheme = switch (parsed.scheme.toLowerCase()) {
       'https' || 'wss' => 'wss',
@@ -430,6 +546,133 @@ class T3AgentService extends GetxService {
         'orchestrationProtocol': '2',
       },
     );
+  }
+
+  // ─── LAN discovery ──────────────────────────────
+
+  /// Hosts of the /24 network around [address], excluding [address] itself.
+  static List<String> subnetHostsOf(String address) {
+    final parts = address.split('.');
+    if (parts.length != 4) return const [];
+    for (final part in parts) {
+      final octet = int.tryParse(part);
+      if (octet == null || octet < 0 || octet > 255) return const [];
+    }
+    return [
+      for (var i = 1; i <= 254; i++)
+        if ('${parts[0]}.${parts[1]}.${parts[2]}.$i' != address)
+          '${parts[0]}.${parts[1]}.${parts[2]}.$i',
+    ];
+  }
+
+  /// Probe order for discovery: the saved URL, loopback, then this device and
+  /// its /24 neighbours on [port]. De-duplicated, saved URL first.
+  static List<String> discoveryCandidates({
+    String savedUrl = '',
+    Iterable<String> localAddresses = const [],
+    int port = defaultPort,
+  }) {
+    final result = <String>[];
+    void add(String url) {
+      if (url.isNotEmpty && !result.contains(url)) result.add(url);
+    }
+
+    add(normalizeServerUrl(savedUrl));
+    add('http://127.0.0.1:$port');
+    for (final address in localAddresses) {
+      add('http://$address:$port');
+      for (final host in subnetHostsOf(address)) {
+        add('http://$host:$port');
+      }
+    }
+    return result;
+  }
+
+  /// True when [baseUrl] answers `GET /` with HTTP 200 quickly, which is how
+  /// the T3 Code server identifies itself on the LAN.
+  Future<bool> probeT3Host(String baseUrl,
+      {Duration timeout = probeTimeout}) async {
+    final base = normalizeServerUrl(baseUrl);
+    if (base.isEmpty) return false;
+    try {
+      final response = await _http.get(Uri.parse('$base/')).timeout(timeout);
+      return response.statusCode == 200;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Searches the saved URL, loopback and the local /24 subnets for a T3
+  /// Code server on [defaultPort]. Concurrent calls share one scan.
+  ///
+  /// [localAddresses] overrides the interface lookup (tests); [batchSize]
+  /// caps how many hosts are probed at once.
+  Future<List<String>> discoverServers({
+    Duration timeout = probeTimeout,
+    int batchSize = 32,
+    List<String>? localAddresses,
+  }) {
+    return _discovery ??= _discoverServers(
+      timeout: timeout,
+      batchSize: batchSize,
+      localAddresses: localAddresses,
+    ).whenComplete(() => _discovery = null);
+  }
+
+  Future<List<String>> _discoverServers({
+    required Duration timeout,
+    required int batchSize,
+    List<String>? localAddresses,
+  }) async {
+    discoveryState.value = 'searching';
+    discoveredServers.clear();
+    final found = <String>[];
+    final probed = <String>{};
+    Future<bool> probe(String url) async {
+      if (!probed.add(url)) return false;
+      return probeT3Host(url, timeout: timeout);
+    }
+
+    try {
+      final saved = normalizeServerUrl(serverUrl);
+      if (saved.isNotEmpty && await probe(saved)) found.add(saved);
+      const loopback = 'http://127.0.0.1:$defaultPort';
+      if (found.isEmpty && await probe(loopback)) found.add(loopback);
+      if (found.isEmpty) {
+        final addresses = localAddresses ?? await t3lan.localIpv4Addresses();
+        final targets = discoveryCandidates(localAddresses: addresses);
+        final size = batchSize > 0 ? batchSize : targets.length;
+        for (var i = 0; i < targets.length; i += size) {
+          final batch = targets.skip(i).take(size).toList();
+          final hits = await Future.wait(batch.map(probe));
+          for (var j = 0; j < batch.length; j++) {
+            if (hits[j]) found.add(batch[j]);
+          }
+          if (found.isNotEmpty) break;
+          if (i + size < targets.length) {
+            await Future<void>.delayed(const Duration(milliseconds: 20));
+          }
+        }
+      }
+    } catch (e) {
+      _log.warning('T3 Code LAN discovery failed', details: e);
+    } finally {
+      discoveredServers.assignAll(found);
+      discoveryState.value = found.isEmpty ? 'none' : 'found';
+    }
+    return List<String>.unmodifiable(found);
+  }
+
+  /// Runs [discoverServers] and saves the first hit as the server URL.
+  Future<String?> discoverAndSave({List<String>? localAddresses}) async {
+    final found = await discoverServers(localAddresses: localAddresses);
+    if (found.isEmpty) return null;
+    final url = found.first;
+    if (url != normalizeServerUrl(serverUrl)) {
+      await _hive.setSetting(AppConstants.keyT3ServerUrl, url);
+      notifySettingsChanged();
+    }
+    return url;
   }
 
   // ─── Server discovery ───────────────────────────
@@ -450,6 +693,62 @@ class T3AgentService extends GetxService {
       providers: _parseProviders(providers),
       models: _parseModels(models),
     );
+  }
+
+  /// Fetches the server list when the launch target is incomplete and fills
+  /// empty project/provider/model settings from it. Returns the fetched
+  /// config, or null when nothing was fetched.
+  Future<T3ServerConfig?> ensureLaunchDefaults() async {
+    if (projectId.isNotEmpty &&
+        providerInstanceId.isNotEmpty &&
+        modelId.isNotEmpty) {
+      return null;
+    }
+    if (serverUrl.isEmpty || token.isEmpty) return null;
+    try {
+      final config = await fetchServerConfig();
+      await applyServerDefaults(config);
+      return config;
+    } catch (e) {
+      _log.warning('T3 Code server config fetch failed', details: e);
+      return null;
+    }
+  }
+
+  /// Fills empty launch settings with the first server entries and persists
+  /// them. Existing values are never overwritten.
+  Future<void> applyServerDefaults(T3ServerConfig config) async {
+    var project = projectId;
+    var instance = providerInstanceId;
+    var model = modelId;
+    if (project.isEmpty && config.projects.isNotEmpty) {
+      project = config.projects.first.id;
+    }
+    if (instance.isEmpty && config.providers.isNotEmpty) {
+      instance = config.providers.first.id;
+    }
+    if (model.isEmpty) {
+      final models = config.modelsForProvider(instance);
+      if (models.isNotEmpty) {
+        model = models.first.selectionId;
+      } else if (config.models.isNotEmpty) {
+        model = config.models.first.selectionId;
+      }
+    }
+    var changed = false;
+    if (project.isNotEmpty && project != projectId) {
+      await _hive.setSetting(AppConstants.keyT3ProjectId, project);
+      changed = true;
+    }
+    if (instance.isNotEmpty && instance != providerInstanceId) {
+      await _hive.setSetting(AppConstants.keyT3ProviderInstanceId, instance);
+      changed = true;
+    }
+    if (model.isNotEmpty && model != modelId) {
+      await _hive.setSetting(AppConstants.keyT3ModelId, model);
+      changed = true;
+    }
+    if (changed) notifySettingsChanged();
   }
 
   /// Saves nothing; connects with the current Hive settings and reads the
@@ -582,28 +881,10 @@ class T3AgentService extends GetxService {
     if (project.isEmpty || instance.isEmpty || model.isEmpty) {
       try {
         final config = await fetchServerConfig();
-        if (project.isEmpty && config.projects.isNotEmpty) {
-          project = config.projects.first.id;
-        }
-        if (instance.isEmpty && config.providers.isNotEmpty) {
-          instance = config.providers.first.id;
-        }
-        final models = config.modelsForProvider(instance);
-        if (model.isEmpty && models.isNotEmpty) {
-          model = models.first.selectionId;
-        } else if (model.isEmpty && config.models.isNotEmpty) {
-          model = config.models.first.selectionId;
-        }
-        if (project.isNotEmpty) {
-          await _hive.setSetting(AppConstants.keyT3ProjectId, project);
-        }
-        if (instance.isNotEmpty) {
-          await _hive.setSetting(
-              AppConstants.keyT3ProviderInstanceId, instance);
-        }
-        if (model.isNotEmpty) {
-          await _hive.setSetting(AppConstants.keyT3ModelId, model);
-        }
+        await applyServerDefaults(config);
+        project = projectId;
+        instance = providerInstanceId;
+        model = modelId;
       } catch (e) {
         _log.warning('T3 Code discovery failed', details: e);
       }
@@ -949,6 +1230,7 @@ class T3AgentService extends GetxService {
   @override
   void onClose() {
     _disposed = true;
+    unawaited(_settingsWatch?.cancel());
     unawaited(disconnect());
     if (_ownsHttpClient) _http.close();
     super.onClose();

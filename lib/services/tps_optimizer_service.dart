@@ -226,7 +226,10 @@ class TpsOptimizerService extends GetxService {
         AppConstants.keyTpsLastProfile, jsonEncode(profile.toJson()));
 
     final cluster = _cluster;
-    if (cluster != null && profile.threads > 0) {
+    // Never override a thread count the user picked in the cluster view.
+    final threadsAuto =
+        _hive.getSetting<bool>(AppConstants.keyTpsThreadsAuto) ?? true;
+    if (cluster != null && profile.threads > 0 && threadsAuto) {
       cluster.setCpuThreads(profile.threads);
     }
 

@@ -367,11 +367,15 @@ class ClusterService extends GetxService {
 
   /// Sets how many CPU cores inference may use (0 = all). Applies to the
   /// next model load and to this device's worker.
-  Future<void> setCpuThreads(int threads) async {
+  ///
+  /// [manual] marks the value as the user's own choice: the TPS optimizer
+  /// then stops re-tuning it (it used to lower the thread count silently).
+  Future<void> setCpuThreads(int threads, {bool manual = false}) async {
     final cores = localCpuDevice.value?.logicalCores ??
         (isDesktopBridge ? Platform.numberOfProcessors : 0);
     cpuThreads.value = cores > 0 ? threads.clamp(0, cores) : 0;
     await _hive.setSetting(AppConstants.keyClusterCpuThreads, cpuThreads.value);
+    await _hive.setSetting(AppConstants.keyTpsThreadsAuto, !manual);
     final cpu = localCpuDevice.value;
     if (cpu != null) {
       localCpuDevice.value =

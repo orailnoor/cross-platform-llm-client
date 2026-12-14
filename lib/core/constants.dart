@@ -20,6 +20,9 @@ class AppConstants {
   static const String keyT3ProjectId = 't3_project_id';
   static const String keyT3ProviderInstanceId = 't3_provider_instance_id';
   static const String keyT3ModelId = 't3_model_id';
+
+  /// Automatically find and connect to the T3 Code server in the LAN.
+  static const String keyT3AutoConnect = 't3_auto_connect';
   static const String keyCloudProvider =
       'cloud_provider'; // 'openai', 'anthropic', 'google', 'kimi'
   static const String keyOpenaiKey = 'openai_api_key';
@@ -83,6 +86,9 @@ class AppConstants {
   static const String keyClusterLocalWeight = 'cluster_local_weight';
   static const String keyClusterCpuTops = 'cluster_cpu_tops';
   static const String keyClusterCpuThreads = 'cluster_cpu_threads';
+  // True while the TPS optimizer owns the CPU thread count. A manual slider
+  // change clears it so the optimizer never overrides the user again.
+  static const String keyTpsThreadsAuto = 'tps_threads_auto';
   static const String keyClusterBenchmark = 'cluster_benchmark';
   static const String keyImageSteps = 'image_steps';
   static const String keyImageGenForceCpu = 'image_gen_force_cpu';

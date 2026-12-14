@@ -604,7 +604,8 @@ class _ClusterViewState extends State<ClusterView> {
                       : null,
                   label:
                       '${cluster.localCpuDevice.value!.effectiveCores} Kerne',
-                  onChanged: (value) => cluster.setCpuThreads(value.round()),
+                  onChanged: (value) =>
+                      cluster.setCpuThreads(value.round(), manual: true),
                 ),
               ),
             ]),

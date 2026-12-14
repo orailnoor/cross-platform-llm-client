@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:get/get.dart';
 
 import '../../../core/constants.dart';
@@ -40,14 +42,19 @@ class T3CodeEngine extends RuntimeEngine {
       return const RuntimeAvailability.available();
     }
     if (_agent.serverUrl.isEmpty) {
-      return const RuntimeAvailability.unavailable(
-          'T3 Server-URL nicht konfiguriert.');
+      return RuntimeAvailability.unavailable(
+          _agent.discoveryState.value == 'searching'
+              ? 'Suche T3-Server im LAN...'
+              : 'T3 Server-URL nicht konfiguriert.');
     }
     if (_agent.status.value == 'resuming') {
       return const RuntimeAvailability.unavailable('Verbindet sich...');
     }
-    // The chat connects to the server on demand, so a configured server is
-    // usable even before the first message.
+    // Selecting T3 should open the connection right away instead of waiting
+    // for the first message; failures are logged by the service.
+    unawaited(_agent.maybeAutoConnect());
+    // A configured server is usable even before the connection is open: the
+    // chat connects on demand.
     return const RuntimeAvailability.available();
   }
 
