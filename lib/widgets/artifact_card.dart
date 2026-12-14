@@ -3,7 +3,9 @@ import 'package:google_fonts/google_fonts.dart';
 
 import '../core/haptics.dart';
 import '../core/ui.dart';
+import '../services/apps_service.dart';
 import '../utils/artifact_parser.dart';
+import 'js_sandbox/agent_webview.dart';
 import 'js_sandbox/js_sandbox.dart';
 import 'js_sandbox/sandbox_document.dart';
 
@@ -51,6 +53,55 @@ class _ArtifactCardState extends State<ArtifactCard> {
     setState(() => _showCode = !_showCode);
   }
 
+  void _openInWebview() {
+    Haptics.selectionClick();
+    Navigator.of(context).push(MaterialPageRoute<void>(
+      builder: (_) => _ArtifactWebviewPage(
+        html: _html,
+        title: 'Artifact WebView',
+      ),
+    ));
+  }
+
+  Future<void> _saveAsApp() async {
+    Haptics.selectionClick();
+    final nameController = TextEditingController(
+      text: 'artifact-${DateTime.now().millisecondsSinceEpoch % 100000}',
+    );
+    final name = await showAppSheet<String>(
+      context,
+      title: 'Save as app',
+      subtitle: 'The artifact is stored in the Apps tab as an HTML app.',
+      builder: (ctx) => Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          TextField(
+            controller: nameController,
+            autofocus: true,
+            onSubmitted: (value) => Navigator.pop(ctx, value),
+            decoration: appInputDecoration(ctx, hint: 'App name'),
+          ),
+          const SizedBox(height: 16),
+          PrimaryButton(
+            label: 'Save',
+            onPressed: () => Navigator.pop(ctx, nameController.text),
+          ),
+        ],
+      ),
+    );
+    nameController.dispose();
+    if (name == null || name.trim().isEmpty) return;
+    final error = await AppsService.ensure().save(name, _html);
+    if (error == null) {
+      showToast('App saved',
+          '"${AppsService.normalizeName(name)}" is now in the Apps tab.',
+          tone: ToastTone.success);
+    } else {
+      showToast('Could not save app', error, tone: ToastTone.error);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final t = AppTokens.of(context);
@@ -95,6 +146,16 @@ class _ArtifactCardState extends State<ArtifactCard> {
                       _hasRun ? Icons.refresh_rounded : Icons.play_arrow_rounded,
                   tooltip: _hasRun ? 'Run again' : 'Run',
                   onTap: _run,
+                ),
+                _IconAction(
+                  icon: Icons.open_in_new_rounded,
+                  tooltip: 'Open in WebView',
+                  onTap: _openInWebview,
+                ),
+                _IconAction(
+                  icon: Icons.save_alt_rounded,
+                  tooltip: 'Save as app',
+                  onTap: _saveAsApp,
                 ),
               ]),
             ),
@@ -182,6 +243,71 @@ class _IconAction extends StatelessWidget {
           child: Icon(icon, size: 18, color: AppTokens.of(context).muted),
         ),
       ),
+    );
+  }
+}
+
+/// Full-screen WebView preview of an artifact, independent from the agent's
+/// WebView so both can be mounted at the same time.
+class _ArtifactWebviewPage extends StatefulWidget {
+  final String html;
+  final String title;
+
+  const _ArtifactWebviewPage({required this.html, required this.title});
+
+  @override
+  State<_ArtifactWebviewPage> createState() => _ArtifactWebviewPageState();
+}
+
+class _ArtifactWebviewPageState extends State<_ArtifactWebviewPage> {
+  late final AgentWebviewHandle _handle;
+
+  @override
+  void initState() {
+    super.initState();
+    _handle = createAgentWebviewHandle(
+      onConsole: (_) {},
+      onUrlChanged: (_) {},
+    );
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _handle.openHtml(widget.html);
+    });
+  }
+
+  @override
+  void dispose() {
+    _handle.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final t = AppTokens.of(context);
+    return Scaffold(
+      backgroundColor: t.bg,
+      appBar: appScreenBar(context, title: widget.title, showBack: true),
+      body: _handle.isSupported
+          ? Padding(
+              padding: const EdgeInsets.all(12),
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(14),
+                child: ColoredBox(
+                  color: Colors.white,
+                  child: _handle.buildView(context),
+                ),
+              ),
+            )
+          : Center(
+              child: Padding(
+                padding: const EdgeInsets.all(24),
+                child: Text(
+                  'The in-app WebView is not available on this platform. '
+                  'Save the artifact as an app and open it in your browser.',
+                  textAlign: TextAlign.center,
+                  style: t.caption,
+                ),
+              ),
+            ),
     );
   }
 }

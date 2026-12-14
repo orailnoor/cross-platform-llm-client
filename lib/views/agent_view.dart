@@ -10,12 +10,14 @@ import '../core/haptics.dart';
 import '../core/ui.dart';
 import '../controllers/agent_controller.dart';
 import '../controllers/settings_controller.dart';
+import '../services/agent_webview_service.dart';
 import '../services/unkernel_shell.dart';
 import '../utils/thought_parser.dart';
 import '../widgets/chat_bubble.dart';
 import '../widgets/thought_disclosure.dart';
 
-/// Agent tab. The top switch chooses Shell (unkernel) or Agent.
+/// Agent tab. The top switch chooses Shell (unkernel, desktop), Agent, or
+/// Web (the live WebView the agent drives, with its console).
 class AgentView extends GetView<AgentController> {
   const AgentView({super.key});
 
@@ -23,25 +25,34 @@ class AgentView extends GetView<AgentController> {
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     return Obx(() {
-      // The shell boots a desktop PTY: on iPad/Android only the Agent pane
-      // exists, so the Shell segment and its pane are not built at all.
+      // The shell boots a desktop PTY: on iPad/Android the Shell segment
+      // and its pane are not built at all.
       final shellSupported = UnkernelShell.isSupported;
-      final mode = shellSupported ? controller.modeIndex.value : 1;
+      final segments = <_AgentSegment>[
+        if (shellSupported) const _AgentSegment('Shell', 0),
+        const _AgentSegment('Agent', 1),
+        const _AgentSegment('Web', 2),
+      ];
+      final mode = controller.modeIndex.value;
+      final selected =
+          segments.any((segment) => segment.mode == mode) ? mode : segments.first.mode;
+      final index = segments.indexWhere((segment) => segment.mode == selected);
       return ColoredBox(
         color: isDark ? Colors.black : Colors.white,
         child: Column(
           children: [
             _AgentHeader(
-              mode: mode,
-              showShell: shellSupported,
+              segments: segments,
+              selected: selected,
               onChanged: controller.setMode,
             ),
             Expanded(
               child: IndexedStack(
-                index: shellSupported ? mode : 0,
+                index: index,
                 children: [
                   if (shellSupported) const _ShellPane(),
                   const _AgentPane(),
+                  const _WebPane(),
                 ],
               ),
             ),
@@ -52,13 +63,19 @@ class AgentView extends GetView<AgentController> {
   }
 }
 
-class _AgentHeader extends StatelessWidget {
+class _AgentSegment {
+  final String label;
   final int mode;
-  final bool showShell;
+  const _AgentSegment(this.label, this.mode);
+}
+
+class _AgentHeader extends StatelessWidget {
+  final List<_AgentSegment> segments;
+  final int selected;
   final ValueChanged<int> onChanged;
 
   const _AgentHeader(
-      {required this.mode, required this.showShell, required this.onChanged});
+      {required this.segments, required this.selected, required this.onChanged});
 
   @override
   Widget build(BuildContext context) {
@@ -90,8 +107,8 @@ class _AgentHeader extends StatelessWidget {
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    if (showShell) _segment('Shell', 0, accent, muted),
-                    _segment('Agent', 1, accent, muted),
+                    for (final segment in segments)
+                      _segment(segment, accent, muted),
                   ],
                 ),
               ),
@@ -102,29 +119,29 @@ class _AgentHeader extends StatelessWidget {
     );
   }
 
-  Widget _segment(String label, int value, Color accent, Color muted) {
-    final selected = mode == value;
+  Widget _segment(_AgentSegment segment, Color accent, Color muted) {
+    final isSelected = selected == segment.mode;
     return Semantics(
       button: true,
-      selected: selected,
-      label: label,
+      selected: isSelected,
+      label: segment.label,
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
-        onTap: () => onChanged(value),
+        onTap: () => onChanged(segment.mode),
         child: AnimatedContainer(
           duration: const Duration(milliseconds: 160),
           curve: Curves.easeOut,
-          padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 6),
+          padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 6),
           decoration: BoxDecoration(
-            color: selected ? accent : Colors.transparent,
+            color: isSelected ? accent : Colors.transparent,
             borderRadius: BorderRadius.circular(7),
           ),
           child: Text(
-            label,
+            segment.label,
             style: GoogleFonts.inter(
               fontSize: 13,
               fontWeight: FontWeight.w600,
-              color: selected ? Colors.white : muted,
+              color: isSelected ? Colors.white : muted,
             ),
           ),
         ),
@@ -299,6 +316,177 @@ class _AgentPane extends StatelessWidget {
   }
 }
 
+// ── Web pane: the live WebView + console ──────────────────────────────────
+
+class _WebPane extends StatefulWidget {
+  const _WebPane();
+
+  @override
+  State<_WebPane> createState() => _WebPaneState();
+}
+
+class _WebPaneState extends State<_WebPane> {
+  late final AgentWebviewService _service;
+  late final Worker _urlWorker;
+  final _urlController = TextEditingController();
+
+  @override
+  void initState() {
+    super.initState();
+    _service = AgentWebviewService.ensure();
+    _urlController.text = _service.currentUrl.value;
+    // Follow navigations the agent triggers while the pane is visible.
+    _urlWorker = ever(_service.currentUrl, (url) {
+      if (url.isNotEmpty && mounted) _urlController.text = url;
+    });
+  }
+
+  @override
+  void dispose() {
+    _urlWorker.dispose();
+    _urlController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _open() async {
+    final target = _urlController.text.trim();
+    if (target.isEmpty) return;
+    FocusManager.instance.primaryFocus?.unfocus();
+    await _service.open(target);
+    if (mounted && _service.currentUrl.value.isNotEmpty) {
+      _urlController.text = _service.currentUrl.value;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final t = AppTokens.of(context);
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 10, 12, 6),
+          child: Row(children: [
+            Expanded(
+              child: TextField(
+                controller: _urlController,
+                onSubmitted: (_) => _open(),
+                keyboardType: TextInputType.url,
+                autocorrect: false,
+                enableSuggestions: false,
+                style: GoogleFonts.inter(fontSize: 13, color: t.text),
+                decoration: appInputDecoration(
+                  context,
+                  hint: 'https://… or app:name',
+                  prefix: Icon(Icons.public_rounded, size: 18, color: t.muted),
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            PillButton(
+              label: 'Open',
+              primary: true,
+              icon: Icons.arrow_forward_rounded,
+              onPressed: _open,
+            ),
+          ]),
+        ),
+        Obx(() {
+          final url = _service.currentUrl.value;
+          if (url.isEmpty) return const SizedBox.shrink();
+          return Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
+            child: Row(children: [
+              Icon(Icons.link_rounded, size: 13, color: t.faint),
+              const SizedBox(width: 5),
+              Expanded(
+                child: Text(
+                  url,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: t.small,
+                ),
+              ),
+            ]),
+          );
+        }),
+        Expanded(
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(14),
+              child: ColoredBox(
+                color: Colors.white,
+                child: _service.buildView(context),
+              ),
+            ),
+          ),
+        ),
+        _ConsolePanel(service: _service),
+      ],
+    );
+  }
+}
+
+class _ConsolePanel extends StatelessWidget {
+  final AgentWebviewService service;
+
+  const _ConsolePanel({required this.service});
+
+  @override
+  Widget build(BuildContext context) {
+    final t = AppTokens.of(context);
+    return SizedBox(
+      height: 148,
+      child: Column(children: [
+        Container(height: 0.5, color: t.hairline),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 4, 6, 0),
+          child: Row(children: [
+            Icon(Icons.terminal_rounded, size: 14, color: t.muted),
+            const SizedBox(width: 6),
+            Text('Console', style: t.label),
+            const Spacer(),
+            IconButton(
+              tooltip: 'Clear console',
+              visualDensity: VisualDensity.compact,
+              onPressed: service.clearConsole,
+              icon: Icon(Icons.delete_outline_rounded,
+                  size: 18, color: t.muted),
+            ),
+          ]),
+        ),
+        Expanded(
+          child: Obx(() {
+            final lines = service.consoleLines;
+            if (lines.isEmpty) {
+              return Center(child: Text('No console output yet.', style: t.small));
+            }
+            return ListView.builder(
+              reverse: true,
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+              itemCount: lines.length,
+              itemBuilder: (_, i) {
+                final line = lines[lines.length - 1 - i];
+                final isError = line.startsWith('error');
+                return Text(
+                  line,
+                  maxLines: 3,
+                  overflow: TextOverflow.ellipsis,
+                  style: GoogleFonts.firaCode(
+                    fontSize: 11,
+                    height: 1.35,
+                    color: isError ? t.red : t.muted,
+                  ),
+                );
+              },
+            );
+          }),
+        ),
+      ]),
+    );
+  }
+}
+
 class _AgentMessageList extends StatelessWidget {
   final AgentController controller;
   final bool isDark;
@@ -371,7 +559,8 @@ class _AgentEmptyState extends StatelessWidget {
               ),
               const SizedBox(height: 8),
               Text(
-                'Describe a goal. The agent runs commands in the unkernel shell and reports back.',
+                'Describe a goal. The agent can drive the WebView, save apps '
+                'and, on desktop, run shell commands.',
                 textAlign: TextAlign.center,
                 style: GoogleFonts.inter(
                   fontSize: 14,

@@ -114,6 +114,17 @@ class AppConstants {
   static const String keyAgentMeshActiveAgent = 'agent_mesh_active_agent';
   static const String agentMeshHostsBox = 'agent_mesh_hosts';
 
+  // Agent tool limits: huge shell / WebView output must not swallow the
+  // conversation context.
+  static const int agentMaxToolOutputChars = 8000;
+  static const int agentMaxConsoleEntries = 300;
+  static const int agentMaxConsoleLineChars = 2000;
+  static const int agentMaxPageTextChars = 12000;
+
+  /// Sub-folder of the app documents directory that stores saved HTML apps
+  /// (`<data>/apps/<name>/index.html`).
+  static const String appsDirName = 'apps';
+
   // Default Model Config
   static const double defaultTemperature = 0.7;
   static const int defaultMaxTokens = 1024;

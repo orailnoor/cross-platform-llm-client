@@ -6,30 +6,47 @@ import 'package:uuid/uuid.dart';
 
 import '../controllers/settings_controller.dart';
 import '../models/chat_message.dart';
+import '../services/agent_webview_service.dart';
+import '../services/apps_service.dart';
 import '../services/cloud_service.dart';
-import '../services/system_ai_service.dart';
 import '../services/execution_service.dart';
 import '../services/inference_service.dart';
+import '../services/system_ai_service.dart';
 import '../services/unkernel_shell.dart';
 
 /// Drives the in-app agent: a conversation with the local / cloud model that
-/// may spawn shell commands via the `CMD:` protocol and feed the results back
-/// until the agent answers without one.
+/// may drive a WebView (`WEB:`), save apps (`APP:`) or spawn shell commands
+/// (`CMD:`) and feeds the results back until the agent answers without one.
 class AgentController extends GetxController {
   final _uuid = const Uuid();
 
   /// The agent persona handed to local and cloud models alike.
-  final String agentSystemPrompt =
-      '''You are the agent of PrivateLM, an autonomous assistant that operates a local Linux machine through a shell.
+  String get agentSystemPrompt {
+    final shell = UnkernelShell.isSupported;
+    final webview = AgentWebviewService.isSupportedOnThisPlatform;
+    return '''You are the agent of PrivateLM, an autonomous assistant that can drive an embedded WebView and, where available, a Linux shell.
 
-You help the user reach a goal by running shell commands in a small Linux sandbox (Alpine Linux). You cannot browse or run anything outside the shell.
+Tools
+- WebView: open web pages or saved app files, run JavaScript, read the browser console and the visible page text.
+- Shell: run commands in a small Alpine Linux sandbox. It only exists on desktop; on phones use the WebView instead.
 
-Rules:
-- Work towards the user's goal step by step. Prefer small, safe, reversible commands.
-- To run a command, your reply must start with a line of the exact form "CMD: <command>".
-- One command per reply. No prose before the CMD: line.
-- After a command finishes you see its output and decide the next step or give the final answer.
-- When the goal is reached, reply with a normal answer without any CMD: line.''';
+Reply format
+A step is the FIRST line of your reply, exactly one step per reply:
+- WEB: open <url>      load a page, a local file or a saved app: "WEB: open https://example.com", "WEB: open app:counter"
+- WEB: js <code>       run JavaScript in the page and return its value, e.g. "WEB: js document.querySelector('#out').innerText". The code runs synchronously; a promise is not awaited.
+- WEB: console         read the recent console.log/warn/error output
+- WEB: text            read the visible text of the current page
+- CMD: <command>       run a shell command (desktop only)
+- APP: save <name>     followed by ONE fenced ```html block in the same reply: saves a complete HTML app to the Apps library. Preview it afterwards with "WEB: open app:<name>".
+
+Rules
+- No prose before the step line. After the step's output comes back, decide the next step or give the final answer.
+- Prefer small, safe, reversible steps.
+- Tool output is capped at about 8000 characters. If it was truncated, ask for a narrower slice (one element, a substring, fewer console lines) instead of repeating the same step.
+- If the user's message contains a URL it is already open in the WebView; the conversation tells you the current URL.
+- When the goal is reached, reply normally without any WEB:, APP: or CMD: line.
+${shell ? '' : '\nThis device has no shell: do not use CMD: steps.'}${webview ? '' : '\nThis device has no in-app WebView: WEB: open hands the URL to the system browser, and WEB: js/text cannot run.'}''';
+  }
 
   // ── Agent conversation ──────────────────────────────────────────────────
 
@@ -42,11 +59,11 @@ Rules:
   final inputFocus = FocusNode();
   final scrollController = ScrollController();
 
-  /// How many command round-trips the agent may perform per goal before it
+  /// How many tool round-trips the agent may perform per goal before it
   /// has to answer with a final reply.
   static const int maxAgentSteps = 12;
 
-  /// The agent runs inside the unkernel shell (Alpine via PTY).
+  /// The agent runs inside the unkernel shell (Alpine via PTY) on desktop.
   final shellStatus = 'Booting'.obs;
   final shellExited = false.obs;
   final shellExitCode = 0.obs;
@@ -60,6 +77,18 @@ Rules:
   bool _followStreaming = true;
 
   @override
+  void onInit() {
+    super.onInit();
+    // The WebView service does not depend on the io-only AppsService itself;
+    // the agent supplies the `app:<name>` resolver.
+    AgentWebviewService.ensure().appPathResolver = (name) async {
+      final apps = AppsService.ensure();
+      if (apps.apps.isEmpty) await apps.load();
+      return apps.entryPath(name);
+    };
+  }
+
+  @override
   void onClose() {
     _stopRequested = true;
     _generationSerial++;
@@ -70,12 +99,12 @@ Rules:
     super.onClose();
   }
 
-  // ── Mode: Shell vs. Agent ───────────────────────────────────────────────
+  // ── Mode: Shell vs. Agent vs. Web ───────────────────────────────────────
 
-  final modeIndex = 0.obs; // 0 = Shell, 1 = Agent
+  final modeIndex = 0.obs; // 0 = Shell, 1 = Agent, 2 = Web
 
   void setMode(int index) {
-    if (index < 0 || index > 1) return;
+    if (index < 0 || index > 2) return;
     if (index == modeIndex.value) return;
     modeIndex.value = index;
   }
@@ -114,8 +143,8 @@ Rules:
 
   // ── Agent loop ──────────────────────────────────────────────────────────
 
-  /// Sends a user turn to the agent and runs the reply -> command -> observe
-  /// loop until the agent answers without a CMD:.
+  /// Sends a user turn to the agent and runs the reply -> step -> observe
+  /// loop until the agent answers without a WEB:, APP: or CMD: line.
   Future<void> send(String text) async {
     final trimmed = text.trim();
     if (trimmed.isEmpty || isRunning.value) return;
@@ -155,9 +184,17 @@ Rules:
 
     final execution = Get.find<ExecutionService>();
     execution.setCommandRunner(_runShellCommand);
+    final webview = AgentWebviewService.ensure();
+
+    // A URL in the prompt is opened before the first model turn, so the
+    // agent starts on the page the user is talking about.
+    final urlContext = await _openPromptUrls(input, webview);
+    final userTurn =
+        urlContext.isEmpty ? input : '$input\n\n$urlContext';
+
     final turns = <Map<String, String>>[
       {'role': 'system', 'content': agentSystemPrompt},
-      {'role': 'user', 'content': input},
+      {'role': 'user', 'content': userTurn},
     ];
 
     messages.add(ChatMessage(
@@ -180,8 +217,8 @@ Rules:
 
         if (_stopRequested || generationId != _generationSerial) break;
 
-        final command = execution.extractCommand(reply);
-        if (command == null) {
+        final step = await _executeReplyStep(execution, reply);
+        if (step == null) {
           // Final answer — no executable step in it.
           messages.add(ChatMessage(
             id: _uuid.v4(),
@@ -193,23 +230,26 @@ Rules:
           break;
         }
 
-        final output = await _executeAgentCommand(command);
+        final output = ExecutionService.truncateOutput(step.output);
         turns.add({
           'role': 'user',
           'content':
-              'The command "$command" finished with this output:\n$output',
+              'The step "${step.label}" finished with this output:\n$output',
         });
 
         messages.add(ChatMessage(
           id: _uuid.v4(),
           chatId: '',
           role: 'assistant',
-          content: command,
+          content: step.label,
           isCommand: true,
           cmdOutput: output,
         ));
         committedAssistant = true;
         executedSteps++;
+        // The step reply is committed as a message; the next generation
+        // starts its own stream.
+        streamingResponse.value = '';
       }
     } catch (e) {
       if (generationId == _generationSerial) {
@@ -235,6 +275,108 @@ Rules:
         streamingResponse.value = '';
       }
     }
+  }
+
+  /// Opens the first URL of [input] in the WebView (a no-op without a URL)
+  /// and returns the context block appended to the model's user turn.
+  Future<String> _openPromptUrls(
+      String input, AgentWebviewService webview) async {
+    final urls = ExecutionService.extractUrls(input);
+    if (urls.isEmpty) return '';
+    String result;
+    try {
+      result = await webview.open(urls.first);
+    } catch (e) {
+      result = 'Could not open ${urls.first}: $e';
+    }
+    final buffer = StringBuffer()
+      ..writeln('[WebView context] The message contains '
+          '${urls.length == 1 ? 'a URL' : '${urls.length} URLs'}: '
+          '${urls.join(', ')}.')
+      ..writeln(result);
+    if (webview.isSupported.value) {
+      final current = webview.currentUrl.value;
+      buffer.writeln('Current URL in the WebView: '
+          '${current.isEmpty ? urls.first : current}');
+    }
+    if (input.toLowerCase().contains('unkernel')) {
+      buffer.writeln('The user mentioned "unkernel" together with a URL: the '
+          'URL is opened in the WebView, not downloaded into the shell.');
+    }
+    return buffer.toString().trim();
+  }
+
+  /// Runs one parsed step from [reply]. Returns null when the reply is a
+  /// final answer (no WEB:, APP: or CMD: step).
+  Future<_AgentStepResult?> _executeReplyStep(
+      ExecutionService execution, String reply) async {
+    final web = execution.extractWebDirective(reply);
+    if (web != null) {
+      final label = web.argument.isEmpty
+          ? 'WEB: ${web.action}'
+          : 'WEB: ${web.action} ${_shorten(web.argument)}';
+      return _AgentStepResult(
+        label: label,
+        output: await _executeWebStep(web.action, web.argument),
+      );
+    }
+
+    final appName = execution.extractAppSave(reply);
+    if (appName != null) {
+      final html = execution.extractHtmlBlock(reply);
+      if (html == null) {
+        return _AgentStepResult(
+          label: 'APP: save $appName',
+          output: 'No fenced html block was found. Reply with '
+              '"APP: save $appName" and ONE ```html block containing the '
+              'complete app.',
+        );
+      }
+      final error = await AppsService.ensure().save(appName, html);
+      return _AgentStepResult(
+        label: 'APP: save $appName',
+        output: error ??
+            'Saved app "$appName" (${html.length} chars). Use '
+                '"WEB: open app:$appName" to preview it.',
+      );
+    }
+
+    final command = execution.extractCommand(reply);
+    if (command != null) {
+      return _AgentStepResult(
+        label: command,
+        output: await _executeAgentCommand(command),
+      );
+    }
+
+    return null;
+  }
+
+  Future<String> _executeWebStep(String action, String argument) async {
+    final webview = AgentWebviewService.ensure();
+    switch (action) {
+      case 'open':
+        if (argument.isEmpty) {
+          return 'WEB: open needs a URL, a file path or app:<name>.';
+        }
+        return webview.open(argument);
+      case 'js':
+        if (argument.isEmpty) return 'WEB: js needs JavaScript code.';
+        return webview.eval(argument);
+      case 'console':
+        return webview.readConsole();
+      case 'text':
+        return webview.readPageText();
+      default:
+        return 'Unknown WEB action "$action". Use "WEB: open <url>", '
+            '"WEB: js <code>", "WEB: console" or "WEB: text".';
+    }
+  }
+
+  String _shorten(String value, {int max = 120}) {
+    final firstLine = value.split('\n').first.trim();
+    if (firstLine.length <= max) return firstLine;
+    return '${firstLine.substring(0, max)}…';
   }
 
   Future<String> _askAgent(
@@ -318,4 +460,11 @@ Rules:
     if ((target - position.pixels).abs() < 8) return;
     scrollController.jumpTo(target);
   }
+}
+
+class _AgentStepResult {
+  final String label;
+  final String output;
+
+  const _AgentStepResult({required this.label, required this.output});
 }

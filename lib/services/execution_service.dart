@@ -1,5 +1,7 @@
 import 'package:get/get.dart';
 
+import '../core/constants.dart';
+
 /// Parses LLM output for CMD: tags and executes commands.
 class ExecutionService extends GetxService {
   Future<String> Function(String command)? _commandRunner;
@@ -55,6 +57,113 @@ class ExecutionService extends GetxService {
     if (!_isValidCommand(command)) return null;
 
     return command;
+  }
+
+  /// Parses a `WEB:` step from the first line of a reply.
+  ///
+  /// Returns the action (`open`, `js`, `console`, `text`, …) and its
+  /// argument. For `js` everything after the prefix is kept, so multi-line
+  /// JavaScript survives; `open` keeps the whole argument (app names may
+  /// contain spaces) and the other actions only need their first token.
+  ({String action, String argument})? extractWebDirective(String rawOutput) {
+    final trimmed = rawOutput.trim();
+    if (trimmed.isEmpty) return null;
+
+    final firstLine = trimmed.split('\n').first.trim();
+    final match = RegExp(r'^WEB:\s*(\S+)(?:\s+([\s\S]*))?$').firstMatch(firstLine);
+    if (match == null) return null;
+
+    final action = match.group(1)!.toLowerCase();
+    var argument = (match.group(2) ?? '').trim();
+    if (action == 'js') {
+      final prefix =
+          RegExp(r'^WEB:\s*js\b', caseSensitive: false).firstMatch(trimmed);
+      if (prefix != null) {
+        argument = _stripCodeFence(trimmed.substring(prefix.end).trim());
+      }
+    } else if (action == 'open') {
+      // Keep the whole argument: app names may contain spaces
+      // ("WEB: open app:My App"); URLs never do.
+      argument = _stripWrappingQuotes(argument);
+    } else {
+      argument = argument.split(RegExp(r'\s+')).firstWhere(
+            (part) => part.isNotEmpty,
+            orElse: () => '',
+          );
+    }
+    return (action: action, argument: argument);
+  }
+
+  /// App name from a first line `APP: save <name>`, else null.
+  String? extractAppSave(String rawOutput) {
+    final trimmed = rawOutput.trim();
+    if (trimmed.isEmpty) return null;
+    final firstLine = trimmed.split('\n').first.trim();
+    final match = RegExp(r'^APP:\s*save\s+(.+)$', caseSensitive: false)
+        .firstMatch(firstLine);
+    final name = _stripWrappingQuotes(match?.group(1)?.trim() ?? '');
+    return name.isEmpty ? null : name;
+  }
+
+  /// First fenced code block in a reply, preferring an `html`-tagged one.
+  /// Used for `APP: save <name>` followed by the app's HTML document.
+  String? extractHtmlBlock(String rawOutput) {
+    final htmlFence =
+        RegExp(r'```html[ \t]*\r?\n([\s\S]*?)```', caseSensitive: false)
+            .firstMatch(rawOutput);
+    final match = htmlFence ??
+        RegExp(r'```[ \t]*\r?\n([\s\S]*?)```').firstMatch(rawOutput);
+    final code = match?.group(1)?.trim() ?? '';
+    return code.isEmpty ? null : code;
+  }
+
+  static String _stripWrappingQuotes(String value) {
+    if (value.length < 2) return value;
+    const pairs = {'"': '"', "'": "'", '`': '`', '<': '>'};
+    final first = value[0];
+    final closer = pairs[first];
+    if (closer != null && value.endsWith(closer)) {
+      return value.substring(1, value.length - 1).trim();
+    }
+    return value;
+  }
+
+  /// Models often wrap JS in a markdown fence even after `WEB: js`. Drop the
+  /// fence lines so the code still runs.
+  static String _stripCodeFence(String code) {
+    final trimmed = code.trim();
+    if (!trimmed.startsWith('```')) return trimmed;
+    final lines = trimmed.split('\n');
+    if (lines.length < 2) return trimmed;
+    final hasClosing = lines.last.trim().startsWith('```');
+    final body = lines.sublist(1, hasClosing ? lines.length - 1 : lines.length);
+    return body.join('\n').trim();
+  }
+
+  static final RegExp _urlPattern = RegExp(r'https?://[^\s<>"\)\]]+');
+
+  /// Every unique http(s) URL mentioned in [text], in order of appearance.
+  /// Trailing sentence punctuation is stripped.
+  static List<String> extractUrls(String text) {
+    final urls = <String>[];
+    for (final match in _urlPattern.allMatches(text)) {
+      var url = match.group(0)!.trim();
+      url = url.replaceFirst(RegExp(r'[.,;:!?]+$'), '');
+      if (url.isNotEmpty && !urls.contains(url)) urls.add(url);
+    }
+    return urls;
+  }
+
+  /// Caps a tool output so a huge page or command log cannot swallow the
+  /// conversation context. The cut is marked explicitly for the model.
+  static String truncateOutput(
+    String output, {
+    int max = AppConstants.agentMaxToolOutputChars,
+  }) {
+    if (output.length <= max) return output;
+    final omitted = output.length - max;
+    return '${output.substring(0, max)}\n\n'
+        '[... output truncated: $omitted more characters ...]';
   }
 
   /// Validate that a command looks like a real shell command,
