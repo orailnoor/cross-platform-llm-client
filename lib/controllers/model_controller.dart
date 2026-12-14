@@ -1440,7 +1440,6 @@ class ModelController extends GetxController {
   static bool _isClusterError(String rawError) {
     final lower = rawError.toLowerCase();
     return lower.contains('phone cluster') ||
-        lower.contains('worker') ||
         lower.contains('cluster:') ||
         lower.contains('too big for these');
   }
