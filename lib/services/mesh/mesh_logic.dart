@@ -494,7 +494,12 @@ class MeshLogic {
   /// Why [filename] cannot be requested as a remote image model, or null when
   /// it can. The host resolves the name inside its own models directory, so a
   /// path is never accepted; helper files and non-image models are rejected.
-  static String? imageModelRequestError(String filename) {
+  ///
+  /// [knownImageModel] is true when this device's catalogue says the file is
+  /// an image model (template/runtime `sd`). Such models may be GGUF files,
+  /// which [isImageModelFile] cannot recognize from the extension alone.
+  static String? imageModelRequestError(String filename,
+      {bool knownImageModel = false}) {
     final name = filename.trim();
     if (name.isEmpty) return 'filename required';
     final lower = name.toLowerCase();
@@ -506,9 +511,10 @@ class MeshLogic {
     if (isAuxiliaryImageFile(name)) {
       return '$name is a helper file (TAESD/VAE), not a model';
     }
-    if (!isImageModelFile(name)) {
+    final ggufImageModel = knownImageModel && lower.endsWith('.gguf');
+    if (!isImageModelFile(name) && !ggufImageModel) {
       return '$name is not an image model '
-          '(.safetensors, .coreml, .mlpackage, .mlmodelc)';
+          '(.safetensors, .gguf, .coreml, .mlpackage, .mlmodelc)';
     }
     return null;
   }

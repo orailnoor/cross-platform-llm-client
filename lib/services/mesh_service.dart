@@ -48,6 +48,7 @@ import 'package:get/get.dart';
 import 'package:uuid/uuid.dart';
 
 import '../core/constants.dart';
+import '../controllers/model_controller.dart';
 import '../controllers/settings_controller.dart';
 import 'app_log_service.dart';
 import 'cluster_service.dart';
@@ -2263,7 +2264,9 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
         deviceId: id,
         deviceName: _name(id),
         message: '${_name(by)} set ${_name(id)} as master');
-    await _pushMasterChoice(id);
+    // Never re-broadcast a received choice: two peers would push it back and
+    // forth forever (the master-ping-pong that flooded the mesh). The master
+    // state travels with the periodic announce instead.
     await _json(request, {'ok': true});
   }
 
@@ -2548,7 +2551,17 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
       return;
     }
     final filename = (body['filename'] as String?)?.trim() ?? '';
-    final requestError = MeshLogic.imageModelRequestError(filename);
+    // GGUF image models (e.g. ideogram4-Q4_0.gguf) are only recognizable
+    // through the catalogue entry, not the file extension.
+    var knownImageModel = false;
+    if (Get.isRegistered<ModelController>()) {
+      final controller = Get.find<ModelController>();
+      final model = controller.availableModels
+          .firstWhereOrNull((m) => m.filename == filename);
+      knownImageModel = model != null && controller.isImageModel(model);
+    }
+    final requestError = MeshLogic.imageModelRequestError(filename,
+        knownImageModel: knownImageModel);
     if (requestError != null) {
       await _json(request, {'error': requestError},
           status: HttpStatus.badRequest);

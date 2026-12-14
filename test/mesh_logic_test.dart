@@ -829,6 +829,12 @@ void main() {
           contains('helper'));
       expect(MeshLogic.imageModelRequestError('qwen.gguf'),
           contains('not an image model'));
+      // GGUF image models are recognized through the catalogue entry.
+      expect(MeshLogic.imageModelRequestError('ideogram4-Q4_0.gguf'), isNotNull);
+      expect(
+          MeshLogic.imageModelRequestError('ideogram4-Q4_0.gguf',
+              knownImageModel: true),
+          isNull);
       expect(MeshLogic.imageModelRequestError('../../etc/passwd'),
           contains('plain file name'));
       expect(MeshLogic.imageModelRequestError('sub/model.safetensors'),

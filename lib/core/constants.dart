@@ -483,7 +483,8 @@ class AppConstants {
       'size': 'about 7 GB',
       'description':
           'Uncensored Qwen image model in GGUF format; requires a desktop-class device',
-      'template': 'chatml',
+      // Diffusion models: sd.cpp loads them, llama.cpp cannot.
+      'template': 'sd',
       'recommended': 'uncensored,image',
     },
     {
@@ -494,7 +495,7 @@ class AppConstants {
       'size': 'about 8 GB',
       'description':
           'MiniMax H3 image model, quantized for local GGUF inference',
-      'template': 'chatml',
+      'template': 'sd',
       'recommended': 'image',
     },
     {
@@ -502,9 +503,11 @@ class AppConstants {
       'filename': 'ideogram4-Q4_0.gguf',
       'url':
           'https://huggingface.co/leejet/ideogram-4-GGUF/resolve/main/ideogram4-Q4_0.gguf',
-      'size': 'about 10 GB',
+      // Real file size: the catalogue size gates the load (85% threshold),
+      // a too-large estimate blocks a complete download as "incomplete".
+      'size': 'about 5.6 GB',
       'description': 'Ideogram 4 local GGUF image model',
-      'template': 'chatml',
+      'template': 'sd',
       'recommended': 'image',
     },
     {
