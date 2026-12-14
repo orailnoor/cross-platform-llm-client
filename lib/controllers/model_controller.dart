@@ -13,6 +13,7 @@ import '../services/app_log_service.dart';
 import '../services/device_info_service.dart';
 import '../models/ai_model.dart';
 import '../core/constants.dart';
+import '../core/platform_caps.dart';
 import '../core/ui.dart';
 import '../services/cluster_service.dart';
 import 'settings_controller.dart';
@@ -81,6 +82,7 @@ class ModelController extends GetxController {
     // (catalogue, import, another device sharing it), but it is one model.
     final unique = <String, AiModel>{};
     for (final m in availableModels) {
+      if (!canRunHere(m)) continue;
       unique.putIfAbsent(m.filename.toLowerCase(), () => m);
     }
     // Loading a model doesn't move it: the list keeps its normal order and
@@ -149,6 +151,7 @@ class ModelController extends GetxController {
         .map((m) => AiModel.fromMap(m))
         // Core ML (Apple NPU) models only run on iOS/macOS.
         .where((m) => supportsAppleNpu || !isNpuModel(m))
+        .where(canRunHere)
         .toList()
       ..addAll(customModels);
     refreshDownloaded();
@@ -209,6 +212,11 @@ class ModelController extends GetxController {
         final lower = file.toLowerCase();
         final runtime = AiModel.runtimeFromFilename(file);
         final isLiteRt = runtime == AiModel.runtimeLiteRt;
+        // LiteRT-LM is Android-only: an imported .litertlm is not offered
+        // elsewhere (the file stays on disk, it just can't run here).
+        if (isLiteRt && !PlatformCaps.canRunLiteRt(PlatformCaps.current)) {
+          continue;
+        }
         final isVision = isLiteRt && AiModel.hasVisionMarker(lower);
 
         availableModels.add(AiModel(
@@ -240,6 +248,10 @@ class ModelController extends GetxController {
       }
     }
     availableModels.assignAll(unique.values);
+
+    // Drop models this platform can't run (LiteRT outside Android), including
+    // ones restored from saved custom URLs or an older session.
+    availableModels.removeWhere((m) => !canRunHere(m));
 
     if (localFilter.value.isEmpty) {
       localFilter.value = defaultLocalFilter;
@@ -372,6 +384,11 @@ class ModelController extends GetxController {
     return model.runtime == AiModel.runtimeLiteRt ||
         model.filename.toLowerCase().endsWith('.litertlm');
   }
+
+  /// Whether this device can run [model] at all. LiteRT-LM is Android-only,
+  /// so on iPad/iPhone/desktop its models are not offered (a GGUF is).
+  bool canRunHere(AiModel model) =>
+      !isLiteRtModel(model) || PlatformCaps.canRunLiteRt(PlatformCaps.current);
 
   bool isLlamaModel(AiModel model) {
     return model.runtime == AiModel.runtimeLlama ||
@@ -632,6 +649,15 @@ class ModelController extends GetxController {
     }
     final isLiteRt = filename.toLowerCase().endsWith('.litertlm') ||
         model?.runtime == AiModel.runtimeLiteRt;
+    // The LiteRT engine is Android-only: say so instead of letting it throw.
+    if (isLiteRt && !PlatformCaps.canRunLiteRt(PlatformCaps.current)) {
+      showToast(
+        'Android Only',
+        'LiteRT-LM models run on Android only. Pick a GGUF model on this device.',
+        tone: ToastTone.warning,
+      );
+      return;
+    }
     // Switching runtimes (LiteRT <-> GGUF) only needs the current engine
     // unloaded first; the load sheet below offers "Unload & continue".
     final fileBytes = await _modelFileBytes(filename, path, model);
@@ -1088,6 +1114,9 @@ class ModelController extends GetxController {
   }
 
   Future<bool> _confirmLiteRtGpuWarning() async {
+    // The GPU/OpenCL warning is about Android drivers; elsewhere LiteRT
+    // doesn't run at all.
+    if (!PlatformCaps.canRunLiteRt(PlatformCaps.current)) return true;
     final mode = _settings.liteRtPerformanceMode.value;
     if (mode == 'cpu_safe') return true;
 

@@ -10,6 +10,7 @@ import '../core/haptics.dart';
 import '../core/ui.dart';
 import '../controllers/agent_controller.dart';
 import '../controllers/settings_controller.dart';
+import '../services/unkernel_shell.dart';
 import '../utils/thought_parser.dart';
 import '../widgets/chat_bubble.dart';
 import '../widgets/thought_disclosure.dart';
@@ -22,21 +23,25 @@ class AgentView extends GetView<AgentController> {
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     return Obx(() {
-      final mode = controller.modeIndex.value;
+      // The shell boots a desktop PTY: on iPad/Android only the Agent pane
+      // exists, so the Shell segment and its pane are not built at all.
+      final shellSupported = UnkernelShell.isSupported;
+      final mode = shellSupported ? controller.modeIndex.value : 1;
       return ColoredBox(
         color: isDark ? Colors.black : Colors.white,
         child: Column(
           children: [
             _AgentHeader(
               mode: mode,
+              showShell: shellSupported,
               onChanged: controller.setMode,
             ),
             Expanded(
               child: IndexedStack(
-                index: mode,
-                children: const [
-                  _ShellPane(),
-                  _AgentPane(),
+                index: shellSupported ? mode : 0,
+                children: [
+                  if (shellSupported) const _ShellPane(),
+                  const _AgentPane(),
                 ],
               ),
             ),
@@ -49,9 +54,11 @@ class AgentView extends GetView<AgentController> {
 
 class _AgentHeader extends StatelessWidget {
   final int mode;
+  final bool showShell;
   final ValueChanged<int> onChanged;
 
-  const _AgentHeader({required this.mode, required this.onChanged});
+  const _AgentHeader(
+      {required this.mode, required this.showShell, required this.onChanged});
 
   @override
   Widget build(BuildContext context) {
@@ -83,7 +90,7 @@ class _AgentHeader extends StatelessWidget {
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    _segment('Shell', 0, accent, muted),
+                    if (showShell) _segment('Shell', 0, accent, muted),
                     _segment('Agent', 1, accent, muted),
                   ],
                 ),
@@ -174,7 +181,9 @@ class _ShellPaneState extends State<_ShellPane> {
     _terminal = Terminal(maxLines: 5000);
     _focus = FocusNode();
     agent.setShellOutputHandler(_terminal.write);
-    agent.startShell();
+    // Never boot unkernel on a platform that can't run it (defensive: this
+    // pane is only built when UnkernelShell.isSupported).
+    if (UnkernelShell.isSupported) agent.startShell();
   }
 
   @override
@@ -255,7 +264,6 @@ class _ShellPaneState extends State<_ShellPane> {
               _terminal,
               focusNode: _focus,
               autofocus: true,
-              hardwareKeyboardOnly: true,
               backgroundOpacity: 1,
               padding: const EdgeInsets.all(8),
               textStyle: const TerminalStyle(

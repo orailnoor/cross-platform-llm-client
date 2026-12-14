@@ -9,32 +9,36 @@ import 'model_view.dart';
 import 'server_view.dart';
 import 'settings_view.dart';
 import '../core/haptics.dart';
+import '../services/unkernel_shell.dart';
 
 class HomeView extends GetView<HomeController> {
   const HomeView({super.key});
 
-  static const _tabs = [
-    _NavItem(
-        icon: Icons.chat_bubble_outline_rounded,
-        activeIcon: Icons.chat_bubble_rounded,
-        label: 'Chat'),
-    _NavItem(
-        icon: Icons.layers_outlined,
-        activeIcon: Icons.layers_rounded,
-        label: 'Models'),
-    _NavItem(
-        icon: Icons.lan_outlined,
-        activeIcon: Icons.lan_rounded,
-        label: 'Server'),
-    _NavItem(
-        icon: Icons.settings_outlined,
-        activeIcon: Icons.settings,
-        label: 'Settings'),
-    _NavItem(
-        icon: Icons.smart_toy_outlined,
-        activeIcon: Icons.smart_toy_rounded,
-        label: 'Agent'),
-  ];
+  /// The tab bar. The Agent tab opens the unkernel shell, which only exists
+  /// on desktop: on Android/iOS it would only offer a dead terminal.
+  List<_NavItem> get _tabs => [
+        const _NavItem(
+            icon: Icons.chat_bubble_outline_rounded,
+            activeIcon: Icons.chat_bubble_rounded,
+            label: 'Chat'),
+        const _NavItem(
+            icon: Icons.layers_outlined,
+            activeIcon: Icons.layers_rounded,
+            label: 'Models'),
+        const _NavItem(
+            icon: Icons.lan_outlined,
+            activeIcon: Icons.lan_rounded,
+            label: 'Server'),
+        const _NavItem(
+            icon: Icons.settings_outlined,
+            activeIcon: Icons.settings,
+            label: 'Settings'),
+        if (UnkernelShell.isSupported)
+          const _NavItem(
+              icon: Icons.smart_toy_outlined,
+              activeIcon: Icons.smart_toy_rounded,
+              label: 'Agent'),
+      ];
 
   bool get _isWide {
     // Force bottom navbar for all layouts per user request
@@ -60,7 +64,7 @@ class HomeView extends GetView<HomeController> {
                 const ModelView(),
                 const ServerView(),
                 const SettingsView(),
-                controller.agentReady.value
+                controller.agentReady.value && UnkernelShell.isSupported
                     ? const AgentView()
                     : const SizedBox.shrink(),
               ],

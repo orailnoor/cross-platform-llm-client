@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 
+import '../core/platform_caps.dart';
 import 'unkernel_frames.dart';
 
 /// Boots Alpine via the unkernel CLI (`npx unkernel`) on a PTY.
@@ -22,6 +23,16 @@ class UnkernelShell {
   final void Function(String data) onOutput;
   final void Function(String status) onStatus;
   final void Function(int? code) onExit;
+
+  static const unsupportedMessage =
+      'The shell runs on desktop (Linux, macOS, Windows), where Node can boot '
+      'unkernel.';
+
+  /// Whether this platform can boot the shell at all. iPad/iPhone and Android
+  /// don't ship python3/npx and can't spawn a PTY child, so the Agent tab and
+  /// its Shell segment are hidden there.
+  static bool get isSupported =>
+      PlatformCaps.canRunUnkernelShell(PlatformCaps.current);
 
   Process? _process;
   StreamSubscription<List<int>>? _stdoutSub;
@@ -50,9 +61,8 @@ class UnkernelShell {
     _parser = UnkernelFrameParser();
     onStatus('Booting');
     try {
-      if (!Platform.isLinux && !Platform.isMacOS && !Platform.isWindows) {
-        throw StateError(
-            'The shell runs on desktop, where Node can boot unkernel.');
+      if (!isSupported) {
+        throw StateError(unsupportedMessage);
       }
       final python = await _which('python3');
       final npx = await _which('npx');

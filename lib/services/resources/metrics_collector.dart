@@ -9,6 +9,7 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart' show kIsWeb;
 
+import '../../core/platform_caps.dart';
 import '../../models/node_metrics.dart';
 import '../inference_linux_engine.dart';
 import 'metrics_parsers.dart';
@@ -198,8 +199,8 @@ class MetricsCollector {
       }
     } catch (_) {}
 
-    // Fallback: nvidia-smi if present.
-    if (!kIsWeb) {
+    // Fallback: nvidia-smi if present (Linux/Windows NVIDIA drivers only).
+    if (PlatformCaps.hasNvidiaSmi(_platform)) {
       try {
         final res = await Process.run('nvidia-smi', [
           '--query-gpu=name,memory.total,memory.free,utilization.gpu,temperature.gpu',
@@ -225,9 +226,10 @@ class MetricsCollector {
   }
 
   Future<List<DiskMetrics>> _disks() async {
-    if (kIsWeb) return const [];
-    // `df -P -k` is POSIX; on Windows fall back to nothing (dart:io lacks
-    // volume listing). Keep it honest: empty list rather than invented.
+    // `df -P -k` is POSIX: Android/Linux/macOS have it, the iOS sandbox
+    // forbids spawning binaries and Windows has no df. Keep it honest: empty
+    // list rather than invented volumes.
+    if (!PlatformCaps.canRunPosixTools(_platform)) return const [];
     try {
       final res = await Process.run('df', ['-P', '-k'], runInShell: false);
       if (res.exitCode != 0) return const [];
