@@ -55,6 +55,7 @@ import 'cluster_service.dart';
 import 'download_service.dart';
 import 'hive_service.dart';
 import 'inference_service.dart';
+import 'node_background_service.dart';
 import 'local_image_service.dart';
 import 'mesh/mesh_discovery.dart';
 import 'mesh/mesh_logic.dart';
@@ -412,6 +413,12 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
     _refreshLinks();
     _startHeartbeat();
     _syncAutoconnect();
+    // Android freezes background apps, which silently kills the mesh: keep
+    // the process alive with the foreground node service while the mesh is on.
+    if (Get.isRegistered<NodeBackgroundService>()) {
+      unawaited(Get.find<NodeBackgroundService>()
+          .start(requestPermissions: false));
+    }
 
     // Let other devices find this node in pairing codes.
     cluster.meshQrExtras = {
@@ -462,6 +469,9 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
     imageHost.value = null;
     nodes.removeWhere((n) => n.id != nodeId);
     await cluster.stopWorker();
+    if (Get.isRegistered<NodeBackgroundService>()) {
+      unawaited(Get.find<NodeBackgroundService>().stop());
+    }
     _log('cluster', message: 'Cluster disabled on ${_name(nodeId)}');
     _applyLocalPolicy();
   }
@@ -1509,7 +1519,13 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
     }
 
     if (masterOffline && _cooldownOk(_lastFailoverAt, _rebalanceCooldown)) {
-      final misses = _offlineMisses[masterId.value] ?? 0;
+      // A master id that is not even in the node list (stale after a
+      // reinstall) is never probed, so its miss counter never grows: treat
+      // it as already lost instead of following a ghost forever.
+      final masterKnown = nodes.any((n) => n.id == masterId.value);
+      final misses = masterKnown
+          ? (_offlineMisses[masterId.value] ?? 0)
+          : _failoverAfterMisses;
       if (misses >= _failoverAfterMisses) {
         _lastFailoverAt = DateTime.now();
         final target = MeshLogic.failoverTarget(
@@ -1524,11 +1540,13 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
           _pendingMasterReload = true;
           await _reloadModel(reason: 'failover (master was lost)');
         } else if (target != null) {
+          // Follow the best remaining candidate instead of only logging it:
+          // otherwise every node keeps pointing at the lost master.
           _log('failover',
               deviceId: target,
               deviceName: _name(target),
-              message:
-                  'Master was lost — ${_name(target)} should take over');
+              message: 'Master was lost — following ${_name(target)}');
+          _followMaster(target);
         }
       }
     }

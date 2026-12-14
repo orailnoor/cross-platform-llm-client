@@ -81,4 +81,15 @@ void main() {
       }
     });
   });
+
+  group('reusePort', () {
+    test('is skipped where Dart rejects it (Android, Windows)', () {
+      expect(PlatformCaps.supportsReusePort('linux'), isTrue);
+      expect(PlatformCaps.supportsReusePort('macos'), isTrue);
+      expect(PlatformCaps.supportsReusePort('ios'), isTrue);
+      expect(PlatformCaps.supportsReusePort('android'), isFalse);
+      expect(PlatformCaps.supportsReusePort('windows'), isFalse);
+      expect(PlatformCaps.supportsReusePort('web'), isFalse);
+    });
+  });
 }

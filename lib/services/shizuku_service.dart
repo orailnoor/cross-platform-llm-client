@@ -282,7 +282,8 @@ app_alive() {
   # pidof matches the truncated comm name for both, so inspect cmdline.
   for f in /proc/[0-9]*/cmdline; do
     c=$(tr '\0' ' ' < "$f" 2>/dev/null)
-    case "$c" in "$PKG "|"$PKG") return 0;; esac
+    # Android pads cmdline with NULs (spaces here), so match a prefix.
+    case "$c" in "$PKG"*) return 0;; esac
   done
   return 1
 }

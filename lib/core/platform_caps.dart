@@ -53,4 +53,10 @@ class PlatformCaps {
   /// and Windows. Phones use the plugin worker instead.
   static bool usesDesktopClusterBridge(String platform) =>
       platform == 'linux' || platform == 'windows';
+
+  /// Whether UDP sockets may bind with `reusePort`. Dart's Android runtime
+  /// rejects it ("reusePort not supported on this platform"), which aborted
+  /// LAN discovery there; Windows lacks it as well.
+  static bool supportsReusePort(String platform) =>
+      const {'linux', 'macos', 'ios'}.contains(platform);
 }

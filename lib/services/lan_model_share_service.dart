@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:get/get.dart';
 
 import '../controllers/model_controller.dart';
+import '../core/platform_caps.dart';
 import 'download_service.dart';
 import 'storage/chunk_source.dart';
 import 'storage/multi_source_downloader.dart';
@@ -97,8 +98,8 @@ class LanModelShareService extends GetxService {
       _discovery =
           await RawDatagramSocket.bind(InternetAddress.anyIPv4, discoveryPort,
               reuseAddress: true,
-              // reusePort is not supported on Windows.
-              reusePort: !Platform.isWindows);
+              // reusePort is missing on Windows and rejected on Android.
+              reusePort: PlatformCaps.supportsReusePort(PlatformCaps.current));
       _discovery!.broadcastEnabled = true;
       _discovery!.listen((event) {
         if (event != RawSocketEvent.read) return;

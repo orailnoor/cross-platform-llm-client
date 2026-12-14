@@ -18,6 +18,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import '../../core/platform_caps.dart';
+
 import 'mesh_security.dart';
 
 /// One device found on the LAN that belongs to the same mesh group.
@@ -101,8 +103,8 @@ class MeshDiscovery {
     try {
       final socket = await RawDatagramSocket.bind(InternetAddress.anyIPv4, port,
           reuseAddress: true,
-          // reusePort is not supported on Windows.
-          reusePort: !Platform.isWindows);
+          // reusePort is missing on Windows and rejected on Android.
+          reusePort: PlatformCaps.supportsReusePort(PlatformCaps.current));
       // stop() may have run while bind() was in flight (app suspended, mesh
       // turned off): don't resurrect a stopped discovery.
       if (!_wantRunning) {

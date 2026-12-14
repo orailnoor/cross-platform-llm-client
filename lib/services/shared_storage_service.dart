@@ -15,6 +15,7 @@ import 'dart:typed_data';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:get/get.dart';
 
+import '../core/platform_caps.dart';
 import 'storage/file_manifest.dart';
 import 'storage/multi_source_downloader.dart';
 import 'storage/sha256.dart';
@@ -65,7 +66,8 @@ class SharedStorageService extends GetxService {
     try {
       _discovery = await RawDatagramSocket.bind(
           InternetAddress.anyIPv4, discoveryPort,
-          reuseAddress: true, reusePort: !Platform.isWindows);
+          reuseAddress: true,
+          reusePort: PlatformCaps.supportsReusePort(PlatformCaps.current));
       _discovery!.broadcastEnabled = true;
       _announceTimer =
           Timer.periodic(const Duration(seconds: 15), (_) => announce());
