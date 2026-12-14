@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import '../controllers/settings_controller.dart';
 import '../core/constants.dart';
+import '../core/platform_caps.dart';
 import '../core/ui.dart';
 import '../widgets/home_empty_state.dart' show providerLabel;
 import '../services/inference_service.dart';
@@ -17,6 +18,7 @@ import '../services/agent_mesh_service.dart';
 import '../services/node_background_service.dart';
 import '../services/shizuku_service.dart';
 import '../models/agent_mesh_host.dart';
+import '../services/t3_agent_service.dart';
 import 'cluster_view.dart';
 import 'resources_view.dart';
 import 'log_view.dart';
@@ -79,6 +81,16 @@ class SettingsView extends GetView<SettingsController> {
               ),
               _navRow(
                 context,
+                icon: Icons.terminal_rounded,
+                title: 'T3 Code server',
+                value: _t3CodeSubtitle().isEmpty
+                    ? 'Not configured'
+                    : _t3CodeSubtitle(),
+                builder: (ctx) => const _T3SettingsSection(),
+                reactive: false,
+              ),
+              _navRow(
+                context,
                 icon: Icons.chat_bubble_outline_rounded,
                 title: 'System prompt',
                 value: controller.globalSystemPrompt.value.trim().isEmpty
@@ -103,17 +115,20 @@ class SettingsView extends GetView<SettingsController> {
             ]),
             const SectionHeader('Performance'),
             AppGroup(dividerIndent: 60, children: [
-              _navRow(
-                context,
-                icon: Icons.speed_rounded,
-                title: 'GGUF & LiteRT',
-                value: switch (controller.liteRtPerformanceMode.value) {
-                  'gpu_fast' => 'GPU fast',
-                  'cpu_safe' => 'CPU safe',
-                  _ => 'Auto fast',
-                },
-                builder: (ctx) => _buildLiteRtGroup(ctx),
-              ),
+              // LiteRT runs through the Android FFI engine only, so its
+              // performance modes are meaningless on iPad and desktop.
+              if (PlatformCaps.canRunLiteRt(PlatformCaps.current))
+                _navRow(
+                  context,
+                  icon: Icons.speed_rounded,
+                  title: 'GGUF & LiteRT',
+                  value: switch (controller.liteRtPerformanceMode.value) {
+                    'gpu_fast' => 'GPU fast',
+                    'cpu_safe' => 'CPU safe',
+                    _ => 'Auto fast',
+                  },
+                  builder: (ctx) => _buildLiteRtGroup(ctx),
+                ),
               _navRow(
                 context,
                 icon: Icons.image_outlined,
@@ -575,6 +590,9 @@ class SettingsView extends GetView<SettingsController> {
   }
 
   String _t3CodeSubtitle() {
+    // Register a dependency so the row refreshes after the T3 settings page
+    // saves something.
+    Get.find<T3AgentService>().settingsRevision.value;
     final hive = Get.find<HiveService>();
     final url =
         (hive.getSetting<String>(AppConstants.keyT3ServerUrl) ?? '').trim();
@@ -761,9 +779,12 @@ class SettingsView extends GetView<SettingsController> {
     final savedRuntime = Get.find<HiveService>()
             .getSetting<String>(AppConstants.keyLocalModelRuntime) ??
         '';
+    // A saved LiteRT runtime only counts on Android, where it can run: on
+    // iPad it would wrongly cap context/tokens at the LiteRT limits.
     final isLiteRtActive = (inference.isModelLoaded.value &&
             inference.loadedModelRuntime.value == 'litert') ||
         (!inference.isModelLoaded.value &&
+            PlatformCaps.canRunLiteRt(PlatformCaps.current) &&
             savedRuntime.toLowerCase() == 'litert');
     final tokenSteps = AppConstants.maxTokensSteps(liteRt: isLiteRtActive);
     final tokenSnapped = AppConstants.closestContextSize(
@@ -1185,6 +1206,387 @@ class SettingsView extends GetView<SettingsController> {
   }
 }
 
+// ── T3 Code settings ───────────────────────────────────────────────────────
+
+/// Server connection and launch target for T3 Code. Reads and writes the Hive
+/// settings directly (the T3 service reads them), so it does not depend on
+/// SettingsController.
+class _T3SettingsSection extends StatefulWidget {
+  const _T3SettingsSection();
+
+  @override
+  State<_T3SettingsSection> createState() => _T3SettingsSectionState();
+}
+
+class _T3SettingsSectionState extends State<_T3SettingsSection> {
+  late final HiveService _hive;
+  late final T3AgentService _agent;
+  late final TextEditingController _url;
+  late final TextEditingController _token;
+  late final TextEditingController _project;
+  late final TextEditingController _provider;
+  late final TextEditingController _model;
+  bool _showToken = false;
+  bool _busy = false;
+  T3ServerConfig? _config;
+  String? _configError;
+
+  @override
+  void initState() {
+    super.initState();
+    _hive = Get.find<HiveService>();
+    _agent = Get.find<T3AgentService>();
+    _url = TextEditingController(
+      text: _hive.getSetting<String>(AppConstants.keyT3ServerUrl) ?? '',
+    );
+    _token = TextEditingController(
+      text: _hive.getSetting<String>(AppConstants.keyT3Token) ?? '',
+    );
+    _project = TextEditingController(
+      text: _hive.getSetting<String>(AppConstants.keyT3ProjectId) ?? '',
+    );
+    _provider = TextEditingController(
+      text:
+          _hive.getSetting<String>(AppConstants.keyT3ProviderInstanceId) ?? '',
+    );
+    _model = TextEditingController(
+      text: _hive.getSetting<String>(AppConstants.keyT3ModelId) ?? '',
+    );
+    WidgetsBinding.instance.addPostFrameCallback((_) => _refreshConfig());
+  }
+
+  @override
+  void dispose() {
+    _url.dispose();
+    _token.dispose();
+    _project.dispose();
+    _provider.dispose();
+    _model.dispose();
+    super.dispose();
+  }
+
+  Future<void> _persist() async {
+    await _hive.setSetting(AppConstants.keyT3ServerUrl, _url.text.trim());
+    await _hive.setSetting(AppConstants.keyT3Token, _token.text.trim());
+    await _hive.setSetting(AppConstants.keyT3ProjectId, _project.text.trim());
+    await _hive.setSetting(
+      AppConstants.keyT3ProviderInstanceId,
+      _provider.text.trim(),
+    );
+    await _hive.setSetting(AppConstants.keyT3ModelId, _model.text.trim());
+    _agent.notifySettingsChanged();
+  }
+
+  Future<void> _refreshConfig({bool save = false}) async {
+    if (save) await _persist();
+    if (_url.text.trim().isEmpty || _token.text.trim().isEmpty) return;
+    try {
+      final config = await _agent.fetchServerConfig();
+      if (!mounted) return;
+      setState(() {
+        _config = config;
+        _configError = null;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _configError = '$e');
+    }
+  }
+
+  Future<void> _test() async {
+    if (_busy) return;
+    FocusScope.of(context).unfocus();
+    setState(() {
+      _busy = true;
+      _configError = null;
+    });
+    try {
+      await _persist();
+      final config = await _agent.testConnection();
+      if (!mounted) return;
+      setState(() {
+        _config = config;
+        _applyDefaults(config);
+      });
+      await _persist();
+      if (!mounted) return;
+      showToast(
+        'T3 Code',
+        'Connected · ${config.projects.length} projects, '
+            '${config.models.length} models',
+        tone: ToastTone.success,
+      );
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _configError = '$e');
+      showToast('T3 Code', 'Connection failed: $e', tone: ToastTone.error);
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  void _applyDefaults(T3ServerConfig config) {
+    if (_project.text.trim().isEmpty && config.projects.isNotEmpty) {
+      _project.text = config.projects.first.id;
+    }
+    if (_provider.text.trim().isEmpty && config.providers.isNotEmpty) {
+      _provider.text = config.providers.first.id;
+    }
+    final models = config.modelsForProvider(_provider.text.trim());
+    if (_model.text.trim().isEmpty && models.isNotEmpty) {
+      _model.text = models.first.selectionId;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final t = AppTokens.of(context);
+    final config = _config;
+    final projects = config?.projects ?? const <T3ProjectOption>[];
+    final providers = config?.providers ?? const <T3ProviderOption>[];
+    final providerModels = config?.modelsForProvider(_provider.text.trim()) ??
+        const <T3ModelOption>[];
+    // A provider instance id does not always equal the model's provider id;
+    // fall back to every model so the picker still works.
+    final models = providerModels.isNotEmpty
+        ? providerModels
+        : (config?.models ?? const <T3ModelOption>[]);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Obx(() {
+          final connected = _agent.isConnected.value;
+          final resuming = _agent.status.value == 'resuming';
+          final label = connected
+              ? 'Connected'
+              : resuming
+                  ? 'Connecting…'
+                  : 'Disconnected';
+          final color = connected
+              ? t.green
+              : resuming
+                  ? t.orange
+                  : t.muted;
+          final error = _agent.lastError.value;
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 14, 16, 6),
+                child: Row(
+                  children: [
+                    Container(
+                      width: 9,
+                      height: 9,
+                      decoration: BoxDecoration(
+                        color: color,
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(child: Text(label, style: t.bodyStrong)),
+                    PillButton(
+                      label: _busy ? 'Testing…' : 'Test',
+                      primary: true,
+                      onPressed: _busy ? null : _test,
+                    ),
+                  ],
+                ),
+              ),
+              if (error.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+                  child: AppNotice(
+                    error,
+                    icon: Icons.error_outline_rounded,
+                    color: t.red,
+                  ),
+                ),
+            ],
+          );
+        }),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 10, 16, 16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              AppField(
+                label: 'Server URL',
+                helper: 'The T3 Code server, e.g. http://192.168.1.149:3773',
+                child: TextField(
+                  controller: _url,
+                  keyboardType: TextInputType.url,
+                  autocorrect: false,
+                  decoration: appInputDecoration(
+                    context,
+                    hint: 'http://host:3773',
+                  ),
+                ),
+              ),
+              const SizedBox(height: 14),
+              AppField(
+                label: 'Access token',
+                helper: 'Bearer token from the T3 Code server.',
+                child: TextField(
+                  controller: _token,
+                  obscureText: !_showToken,
+                  autocorrect: false,
+                  enableSuggestions: false,
+                  decoration: appInputDecoration(
+                    context,
+                    hint: 'Token',
+                    suffix: IconButton(
+                      tooltip: _showToken ? 'Hide token' : 'Show token',
+                      onPressed: () => setState(() => _showToken = !_showToken),
+                      icon: Icon(
+                        _showToken
+                            ? Icons.visibility_off_rounded
+                            : Icons.visibility_rounded,
+                        size: 18,
+                        color: t.accent,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 14),
+              _picker(
+                context,
+                label: 'Project',
+                controller: _project,
+                hint: 'Project id',
+                options: [
+                  for (final project in projects)
+                    (id: project.id, label: project.title),
+                ],
+              ),
+              const SizedBox(height: 14),
+              _picker(
+                context,
+                label: 'Provider instance',
+                controller: _provider,
+                hint: 'Instance id',
+                options: [
+                  for (final provider in providers)
+                    (id: provider.id, label: provider.name),
+                ],
+              ),
+              const SizedBox(height: 14),
+              _picker(
+                context,
+                label: 'Model',
+                controller: _model,
+                hint: 'Model id',
+                options: [
+                  for (final model in models)
+                    (id: model.selectionId, label: model.name),
+                ],
+              ),
+              const SizedBox(height: 16),
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      config == null
+                          ? 'Set URL and token, then fetch the server list.'
+                          : '${config.projects.length} projects · '
+                              '${config.providers.length} providers · '
+                              '${config.models.length} models',
+                      style: t.small,
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  PillButton(
+                    label: 'Refresh',
+                    onPressed: _busy ? null : () => _refreshConfig(save: true),
+                  ),
+                ],
+              ),
+              if (_configError != null) ...[
+                const SizedBox(height: 10),
+                AppNotice(
+                  _configError!,
+                  icon: Icons.cloud_off_rounded,
+                  color: t.orange,
+                ),
+              ],
+              const SizedBox(height: 12),
+              PillButton(
+                label: 'Save',
+                primary: true,
+                onPressed: () async {
+                  FocusScope.of(context).unfocus();
+                  await _persist();
+                  showToast(
+                    'Saved',
+                    'T3 Code settings saved',
+                    tone: ToastTone.success,
+                  );
+                },
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _picker(
+    BuildContext context, {
+    required String label,
+    required TextEditingController controller,
+    required String hint,
+    required List<({String id, String label})> options,
+  }) {
+    final t = AppTokens.of(context);
+    final current = controller.text.trim();
+    final hasCurrent = options.any((option) => option.id == current);
+    return AppField(
+      label: label,
+      helper: options.isEmpty
+          ? 'Free text: paste the id from the T3 server.'
+          : null,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          TextField(
+            controller: controller,
+            autocorrect: false,
+            decoration: appInputDecoration(context, hint: hint),
+            onChanged: (_) => setState(() {}),
+          ),
+          if (options.isNotEmpty) ...[
+            const SizedBox(height: 8),
+            DropdownButtonFormField<String>(
+              key: ValueKey('$label:${options.length}:$current'),
+              initialValue: hasCurrent ? current : null,
+              isExpanded: true,
+              borderRadius: BorderRadius.circular(12),
+              dropdownColor: t.isDark ? const Color(0xFF2C2C2E) : Colors.white,
+              icon: Icon(Icons.expand_more_rounded, color: t.muted, size: 20),
+              style: t.body,
+              decoration: appInputDecoration(context, hint: 'From server'),
+              items: [
+                for (final option in options)
+                  DropdownMenuItem(
+                    value: option.id,
+                    child: Text(
+                      '${option.label} · ${option.id}',
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+              ],
+              onChanged: (value) {
+                if (value == null) return;
+                setState(() => controller.text = value);
+              },
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
 /// A settings section on its own page. Rebuilds with the controller state.
 class _SettingsPage extends StatelessWidget {
   final String title;

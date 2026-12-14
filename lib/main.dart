@@ -125,7 +125,6 @@ void main() {
     }
     Get.put(CloudService());
     Get.put(SystemAiService());
-    Get.put(T3AgentService());
     Get.put(DownloadService());
     Get.put(LanModelShareService(), permanent: true);
     Get.put(SharedStorageService(), permanent: true);

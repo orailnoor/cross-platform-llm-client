@@ -39,12 +39,16 @@ class T3CodeEngine extends RuntimeEngine {
     if (_agent.isConnected.value) {
       return const RuntimeAvailability.available();
     }
-    return RuntimeAvailability.unavailable(
-        _agent.status.value == 'resuming'
-            ? 'Verbindet sich...'
-            : _agent.serverUrl.isEmpty
-                ? 'T3 Server-URL nicht konfiguriert.'
-                : 'T3 Server nicht verbunden.');
+    if (_agent.serverUrl.isEmpty) {
+      return const RuntimeAvailability.unavailable(
+          'T3 Server-URL nicht konfiguriert.');
+    }
+    if (_agent.status.value == 'resuming') {
+      return const RuntimeAvailability.unavailable('Verbindet sich...');
+    }
+    // The chat connects to the server on demand, so a configured server is
+    // usable even before the first message.
+    return const RuntimeAvailability.available();
   }
 
   @override
@@ -74,13 +78,15 @@ class T3CodeEngine extends RuntimeEngine {
   Future<List<CrashHost>> getCrashedHosts() async {
     if (_agent.isConnected.value) return const [];
     final url = _agent.serverUrl.trim();
-    if (url.isEmpty) return const [];
+    final error = _agent.lastError.value.trim();
+    // Merely being disconnected is not a crash: the chat connects on demand.
+    if (url.isEmpty || error.isEmpty) return const [];
     return [
       CrashHost(
         host: url,
         name: name,
         lastCrashAt: DateTime.now(),
-        message: 'Nicht verbunden (Status: ${_agent.status.value}).',
+        message: error,
       ),
     ];
   }

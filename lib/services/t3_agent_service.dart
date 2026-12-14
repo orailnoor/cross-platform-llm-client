@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:get/get.dart';
 import 'package:http/http.dart' as http;
 import 'package:uuid/uuid.dart';
@@ -9,8 +10,8 @@ import '../core/constants.dart';
 import 'app_log_service.dart';
 import 'hive_service.dart';
 import 'runtimes/runtime_engine.dart' show TrafficStats;
-import 't3_code_ws_io.dart'
-    if (dart.library.html) 't3_code_ws_web.dart' as t3ws;
+import 't3_code_ws_io.dart' if (dart.library.html) 't3_code_ws_web.dart'
+    as t3ws;
 
 /// Channel to the T3 Code server.
 ///
@@ -25,14 +26,89 @@ abstract class T3WsChannel {
 
 typedef T3WsConnector = Future<T3WsChannel> Function(Uri url);
 
+/// A project exposed by the server (`GET /api/projects`).
+class T3ProjectOption {
+  const T3ProjectOption(
+      {required this.id, required this.title, this.workspaceRoot = ''});
+
+  final String id;
+  final String title;
+  final String workspaceRoot;
+}
+
+/// A provider instance exposed by the server (`GET /api/provider`).
+class T3ProviderOption {
+  const T3ProviderOption({required this.id, required this.name});
+
+  final String id;
+  final String name;
+}
+
+/// A model exposed by the server (`GET /api/model`).
+class T3ModelOption {
+  const T3ModelOption(
+      {required this.id, required this.providerId, required this.name});
+
+  final String id;
+  final String providerId;
+  final String name;
+
+  /// Model id as the orchestration expects it: provider-prefixed when the
+  /// server returned a bare model id.
+  String get selectionId =>
+      id.contains('/') ? id : (providerId.isEmpty ? id : '$providerId/$id');
+}
+
+/// What the T3 settings UI needs to pick a launch target.
+class T3ServerConfig {
+  const T3ServerConfig({
+    this.projects = const [],
+    this.providers = const [],
+    this.models = const [],
+  });
+
+  final List<T3ProjectOption> projects;
+  final List<T3ProviderOption> providers;
+  final List<T3ModelOption> models;
+
+  T3ProjectOption? projectById(String id) {
+    for (final project in projects) {
+      if (project.id == id) return project;
+    }
+    return null;
+  }
+
+  T3ProviderOption? providerById(String id) {
+    for (final provider in providers) {
+      if (provider.id == id) return provider;
+    }
+    return null;
+  }
+
+  T3ModelOption? modelById(String id) {
+    for (final model in models) {
+      if (model.id == id || model.selectionId == id) return model;
+    }
+    return null;
+  }
+
+  List<T3ModelOption> modelsForProvider(String providerId) => providerId.isEmpty
+      ? models
+      : models.where((model) => model.providerId == providerId).toList();
+}
+
 /// T3 Code agent — runs the user's messages on a T3 Code server through its
 /// orchestration RPC.
 class T3AgentService extends GetxService {
-  T3AgentService({T3WsConnector? connectSocket})
-      : _connectSocket = connectSocket ??
-            ((url) async => t3ws.RealT3WsChannel(url));
+  T3AgentService({T3WsConnector? connectSocket, http.Client? httpClient})
+      : _connectSocket =
+            connectSocket ?? ((url) async => t3ws.RealT3WsChannel(url)),
+        _http = httpClient ?? http.Client(),
+        _ownsHttpClient = httpClient == null;
 
   final T3WsConnector _connectSocket;
+  final http.Client _http;
+  final bool _ownsHttpClient;
   final HiveService _hive = Get.find<HiveService>();
   final AppLogService _log = Get.find<AppLogService>();
   final _uuid = const Uuid();
@@ -42,6 +118,14 @@ class T3AgentService extends GetxService {
   final currentSessionState = ''.obs;
   final isConnected = false.obs;
 
+  /// Last connection error, for the settings UI.
+  final lastError = ''.obs;
+
+  /// Bumped when the T3 settings in Hive change, so open UI can refresh.
+  final settingsRevision = 0.obs;
+
+  void notifySettingsChanged() => settingsRevision.value++;
+
   static const Set<String> _terminalRunStatuses = {
     'completed',
     'failed',
@@ -50,15 +134,34 @@ class T3AgentService extends GetxService {
     'rolled_back',
   };
   static const Duration _ticketTimeout = Duration(seconds: 10);
+  static const Duration _httpTimeout = Duration(seconds: 15);
+  static const Duration _connectTimeout = Duration(seconds: 20);
+  static const Duration _sequenceWriteDelay = Duration(seconds: 1);
   static const Duration _minReconnectDelay = Duration(seconds: 2);
   static const Duration _maxReconnectDelay = Duration(seconds: 30);
 
   _T3WsRpc? _rpc;
+  Future<void>? _connecting;
+  Object? _connectionToken;
   final List<_StreamSession> _sessions = [];
+
+  /// Streaming text per turn item, keyed by `<threadId>/<itemId>`.
   final Map<String, String> _textByItemId = {};
-  int _sequence = 0;
-  int _reconnectAttempts = 0;
+
+  /// Last known status per run, keyed by thread then run id.
+  final Map<String, Map<String, String>> _runStatusByThread = {};
+
+  /// Last final assistant message text per thread, used when a run completes
+  /// without any streamed turn-item text.
+  final Map<String, String> _lastFinalTextByThread = {};
+
+  /// Highest seen sequence per thread, mirrored to Hive (throttled).
+  final Map<String, int> _sequenceByThreadId = {};
+  final Map<String, int> _pendingSequenceWrites = {};
+  Timer? _sequenceWriteTimer;
+
   Timer? _reconnectTimer;
+  int _reconnectAttempts = 0;
   bool _disposed = false;
   bool _stopping = false;
 
@@ -66,14 +169,42 @@ class T3AgentService extends GetxService {
   int bytesReceived = 0;
 
   String get serverUrl =>
-      _hive.getSetting<String>(AppConstants.keyT3ServerUrl) ?? '';
-  String get token => _hive.getSetting<String>(AppConstants.keyT3Token) ?? '';
+      (_hive.getSetting<String>(AppConstants.keyT3ServerUrl) ?? '').trim();
+  String get token =>
+      (_hive.getSetting<String>(AppConstants.keyT3Token) ?? '').trim();
   String? get cachedThreadId {
     final id = _hive.getSetting<String>(AppConstants.keyT3ThreadId);
     return id == null || id.isEmpty ? null : id;
   }
 
-  int get cachedSequence => _hive.getSetting<int>(AppConstants.keyT3Sequence) ?? 0;
+  String get projectId =>
+      (_hive.getSetting<String>(AppConstants.keyT3ProjectId) ?? '').trim();
+  String get providerInstanceId =>
+      (_hive.getSetting<String>(AppConstants.keyT3ProviderInstanceId) ?? '')
+          .trim();
+  String get modelId =>
+      (_hive.getSetting<String>(AppConstants.keyT3ModelId) ?? '').trim();
+
+  int get cachedSequence {
+    final threadId = cachedThreadId;
+    return threadId == null ? 0 : sequenceForThread(threadId);
+  }
+
+  /// Resume sequence for [threadId], seeded from its own Hive entry.
+  int sequenceForThread(String threadId) {
+    final inMemory = _sequenceByThreadId[threadId];
+    if (inMemory != null) return inMemory;
+    final stored = _hive.getSetting<int>(_sequenceKey(threadId));
+    if (stored != null) return stored;
+    // Backwards compatibility with the old app-wide sequence value.
+    if (threadId == cachedThreadId) {
+      return _hive.getSetting<int>(AppConstants.keyT3Sequence) ?? 0;
+    }
+    return 0;
+  }
+
+  String _sequenceKey(String threadId) =>
+      '${AppConstants.keyT3Sequence}:$threadId';
 
   TrafficStats get traffic => TrafficStats(
         bytesSent: _rpc?.bytesSent ?? 0,
@@ -84,106 +215,156 @@ class T3AgentService extends GetxService {
 
   // ─── Connection ─────────────────────────────────
 
-  Future<void> connect() async {
-    if (isConnected.value) return;
-    _cancelReconnect();
+  /// Connects once; concurrent callers share the same attempt.
+  Future<void> connect() {
+    if (isConnected.value) return Future<void>.value();
+    return _connecting ??= _connect().whenComplete(() => _connecting = null);
+  }
+
+  Future<void> _connect() async {
+    _cancelReconnectTimer();
     _stopping = false;
     status.value = 'resuming';
+    lastError.value = '';
     try {
       final ticket = await _issueTicket();
-      if (_disposed) return;
-      final rpc = await _T3WsRpc.connect(
+      if (_disposed || _stopping) return;
+      final token = Object();
+      _connectionToken = token;
+      final connecting = _T3WsRpc.connect(
         _connectSocket,
-        _wsUrl(ticket),
-        onClosed: _onSocketClosed,
+        wsUrlFor(serverUrl, ticket),
+        onClosed: () => _onSocketClosed(token),
         onFrame: _handleStreamFrame,
       );
-      if (_disposed) {
+      _T3WsRpc? rpc;
+      try {
+        rpc = await connecting.timeout(_connectTimeout);
+      } on TimeoutException {
+        // The socket may still come up after the timeout: close it then.
+        unawaited(connecting.then((late) => late.close(), onError: (_) {}));
+        rethrow;
+      }
+      if (_disposed || _stopping || rpc.isClosed) {
         await rpc.close();
+        if (!_disposed && !_stopping) {
+          throw StateError('T3 WebSocket closed during connect.');
+        }
         return;
       }
       _rpc = rpc;
       isConnected.value = true;
       status.value = 'connected';
+      _reconnectAttempts = 0;
     } catch (e) {
       _log.error('T3 Code connect failed', details: e);
+      lastError.value = '$e';
       status.value = 'disconnected';
+      isConnected.value = false;
       rethrow;
     }
   }
 
   Future<void> disconnect() async {
-    _cancelReconnect();
+    _cancelReconnectTimer();
+    _reconnectAttempts = 0;
+    _connectionToken = null;
     _stopping = true;
     status.value = 'disconnected';
     isConnected.value = false;
     final sessions = List<_StreamSession>.of(_sessions);
     _sessions.clear();
-    for (final session in sessions) session.complete();
+    for (final session in sessions) {
+      session.complete();
+    }
     final rpc = _rpc;
     _rpc = null;
     if (rpc != null) await rpc.close();
-    // Cache the session so reconnect() can resume it.
-    await _hive.setSetting(AppConstants.keyT3ThreadId, cachedThreadId ?? '');
-    await _hive.setSetting(AppConstants.keyT3Sequence, _sequence);
+    // Keep the resume cursor: never clobber a cached sequence with 0.
+    await _flushSequenceWrites();
   }
 
   /// Reconnects to the server and resumes the cached thread at its cached
   /// sequence.
   Future<void> reconnect() async {
-    _cancelReconnect();
-    status.value = 'resuming';
-    await disconnect();
+    final old = _rpc;
+    _rpc = null;
+    isConnected.value = false;
+    if (old != null) await old.close();
     await connect();
     final rpc = _rpc;
     final threadId = cachedThreadId;
     if (rpc != null && threadId != null) {
       try {
-        final projection = await rpc
-            .request('orchestration.getThreadProjection', {'threadId': threadId});
-        _applyProjection(projection);
+        final projection = await rpc.request(
+            'orchestration.getThreadProjection', {'threadId': threadId});
+        _applyProjection(threadId, projection);
         subscribe(threadId: threadId, afterSequence: cachedSequence);
       } catch (e) {
         _log.error('T3 Code resume failed', details: e);
       }
     }
-    status.value = 'connected';
   }
 
-  void _onSocketClosed() {
-    if (_stopping) return;
+  void _onSocketClosed([Object? token]) {
+    if (token != null && !identical(token, _connectionToken)) return;
+    if (_stopping || _disposed) return;
+    _connectionToken = null;
     isConnected.value = false;
     status.value = 'disconnected';
     final sessions = List<_StreamSession>.of(_sessions);
     _sessions.clear();
-    for (final session in sessions) session.complete();
+    for (final session in sessions) {
+      session.fail(StateError('T3 Code connection lost.'));
+    }
     _scheduleReconnect();
   }
 
-  void _cancelReconnect() {
+  void _cancelReconnectTimer() {
     _reconnectTimer?.cancel();
     _reconnectTimer = null;
-    _reconnectAttempts = 0;
   }
 
+  /// Backoff for reconnect attempt [attempt] (0-based): 2s, 4s, 8s, … 30s.
+  @visibleForTesting
+  static Duration reconnectDelayFor(int attempt) {
+    final capped = attempt.clamp(0, 6);
+    final delay = _minReconnectDelay * (1 << capped);
+    return delay > _maxReconnectDelay ? _maxReconnectDelay : delay;
+  }
+
+  /// Exposed for tests: how many automatic reconnect attempts are pending.
+  @visibleForTesting
+  int get reconnectAttempts => _reconnectAttempts;
+
   void _scheduleReconnect() {
-    final backoff = _minReconnectDelay * (_reconnectAttempts + 1);
-    final delay = backoff > _maxReconnectDelay ? _maxReconnectDelay : backoff;
+    if (_disposed || _stopping) return;
+    _reconnectTimer?.cancel();
+    final delay = reconnectDelayFor(_reconnectAttempts);
+    _reconnectAttempts++;
     _reconnectTimer = Timer(delay, () {
       _reconnectTimer = null;
-      if (!isConnected.value) unawaited(reconnect());
+      if (_disposed || _stopping || isConnected.value) return;
+      unawaited(reconnect().catchError((Object e, StackTrace st) {
+        _log.error('T3 Code reconnect failed', details: e);
+        _scheduleReconnect();
+      }));
     });
   }
 
   Future<String> _issueTicket() async {
-    final base = serverUrl.trim().replaceAll(RegExp(r'/+$'), '');
+    final base = _endpointBase;
     if (base.isEmpty) {
       throw Exception('T3 Server-URL nicht konfiguriert.');
     }
-    final headers = {'Authorization': 'Bearer ${token.trim()}'};
+    if (token.isEmpty) {
+      throw Exception('T3 Token nicht konfiguriert.');
+    }
+    final headers = {'Authorization': 'Bearer $token'};
     try {
-      final response = await http
-          .post(Uri.parse('$base/api/auth/websocket-ticket/rpc'), headers: headers)
+      final response = await _http
+          .post(Uri.parse('$base/api/auth/websocket-ticket/rpc'),
+              headers: headers)
           .timeout(_ticketTimeout);
       if (response.statusCode == 200) {
         final ticket = _ticketOf(response.body);
@@ -193,7 +374,7 @@ class T3AgentService extends GetxService {
     } catch (_) {
       // Older servers only expose the bare endpoint.
     }
-    final response = await http
+    final response = await _http
         .post(Uri.parse('$base/api/auth/websocket-ticket'), headers: headers)
         .timeout(_ticketTimeout);
     if (response.statusCode != 200) {
@@ -215,19 +396,140 @@ class T3AgentService extends GetxService {
     return null;
   }
 
-  Uri _wsUrl(String ticket) {
-    final base = serverUrl.trim().replaceAll(RegExp(r'/+$'), '');
+  /// Base address without a trailing slash, with `http://` assumed when the
+  /// user leaves the scheme out.
+  String get _endpointBase => _normalizeBase(serverUrl);
+
+  static String _normalizeBase(String raw) {
+    final value = raw.trim();
+    if (value.isEmpty) return '';
+    final withScheme = RegExp(r'^[a-zA-Z][a-zA-Z0-9+.-]*://').hasMatch(value)
+        ? value
+        : 'http://$value';
+    return withScheme.replaceAll(RegExp(r'/+$'), '');
+  }
+
+  /// WebSocket URL for [serverUrl], keeping any path prefix and the scheme
+  /// (https → wss, ws/wss as given).
+  @visibleForTesting
+  static Uri wsUrlFor(String serverUrl, String ticket) {
+    final base = _normalizeBase(serverUrl);
     final parsed = Uri.parse(base);
+    final scheme = switch (parsed.scheme.toLowerCase()) {
+      'https' || 'wss' => 'wss',
+      _ => 'ws',
+    };
+    final prefix = parsed.path.replaceAll(RegExp(r'/+$'), '');
     return Uri(
-      scheme: parsed.isScheme('https') ? 'wss' : 'ws',
+      scheme: scheme,
       host: parsed.host,
       port: parsed.hasPort ? parsed.port : null,
-      path: '/ws',
+      path: prefix.isEmpty ? '/ws' : '$prefix/ws',
       queryParameters: {
         'wsTicket': ticket,
         'orchestrationProtocol': '2',
       },
     );
+  }
+
+  // ─── Server discovery ───────────────────────────
+
+  /// Reads projects, provider instances and models from the server.
+  ///
+  /// Projects are required; provider/model routes only exist on newer servers,
+  /// so their absence just leaves the free-text pickers in place.
+  Future<T3ServerConfig> fetchServerConfig() async {
+    final base = _endpointBase;
+    if (base.isEmpty) throw StateError('T3 Server-URL nicht konfiguriert.');
+    if (token.isEmpty) throw StateError('T3 Token nicht konfiguriert.');
+    final projects = await _getJson('$base/api/projects');
+    final providers = await _getJsonOrNull('$base/api/provider');
+    final models = await _getJsonOrNull('$base/api/model');
+    return T3ServerConfig(
+      projects: _parseProjects(projects),
+      providers: _parseProviders(providers),
+      models: _parseModels(models),
+    );
+  }
+
+  /// Saves nothing; connects with the current Hive settings and reads the
+  /// server configuration. Used by the settings "Test" button.
+  Future<T3ServerConfig> testConnection() async {
+    if (isConnected.value) await disconnect();
+    await connect();
+    return fetchServerConfig();
+  }
+
+  Future<dynamic> _getJson(String url) async {
+    final response = await _http.get(Uri.parse(url),
+        headers: {'Authorization': 'Bearer $token'}).timeout(_httpTimeout);
+    if (response.statusCode != 200) {
+      throw Exception('T3 ${Uri.parse(url).path}: HTTP ${response.statusCode}');
+    }
+    return jsonDecode(response.body);
+  }
+
+  Future<dynamic> _getJsonOrNull(String url) async {
+    try {
+      return await _getJson(url);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  List<T3ProjectOption> _parseProjects(dynamic decoded) => _wireList(decoded)
+      .map((project) => T3ProjectOption(
+            id: project['id']?.toString() ?? '',
+            title:
+                project['title']?.toString() ?? project['id']?.toString() ?? '',
+            workspaceRoot: project['workspaceRoot']?.toString() ?? '',
+          ))
+      .where((project) => project.id.isNotEmpty)
+      .toList();
+
+  List<T3ProviderOption> _parseProviders(dynamic decoded) => _wireList(decoded)
+      .map((provider) => T3ProviderOption(
+            id: provider['id']?.toString() ?? '',
+            name: provider['name']?.toString() ??
+                provider['id']?.toString() ??
+                '',
+          ))
+      .where((provider) => provider.id.isNotEmpty)
+      .toList();
+
+  List<T3ModelOption> _parseModels(dynamic decoded) => _wireList(decoded)
+      .where((model) => model['enabled'] != false)
+      .map((model) {
+        final id =
+            model['id']?.toString() ?? model['modelID']?.toString() ?? '';
+        return T3ModelOption(
+          id: id,
+          providerId: model['providerID']?.toString() ?? '',
+          name: model['name']?.toString() ?? id,
+        );
+      })
+      .where((model) => model.id.isNotEmpty)
+      .toList();
+
+  /// Accepts a bare array, `{data: [...]}`, `{projects: [...]}` or
+  /// `{data: {projects: [...]}}` — the server has used both shapes.
+  List<Map<String, dynamic>> _wireList(dynamic decoded) {
+    var value = decoded;
+    for (var depth = 0; depth < 3; depth++) {
+      if (value is! Map) break;
+      if (value['data'] != null) {
+        value = value['data'];
+      } else if (value['projects'] is List) {
+        value = value['projects'];
+      } else {
+        break;
+      }
+    }
+    if (value is! List) return const [];
+    return value
+        .whereType<Map>()
+        .map((entry) => Map<String, dynamic>.from(entry))
+        .toList();
   }
 
   // ─── Threads & Messages ──────────────────────────
@@ -236,34 +538,105 @@ class T3AgentService extends GetxService {
   /// `orchestration.getThreadProjection`; otherwise a new thread is launched
   /// and its id cached in Hive.
   Future<String> openThread() async {
+    final rpc = _rpc;
+    if (rpc == null) {
+      throw StateError('T3 Server nicht verbunden.');
+    }
     final cached = cachedThreadId;
-    if (cached != null && _rpc != null) {
+    if (cached != null) {
       try {
-        final projection =
-            await _rpc!.request('orchestration.getThreadProjection', {'threadId': cached});
-        _applyProjection(projection);
-        return cached;
+        final projection = await rpc
+            .request('orchestration.getThreadProjection', {'threadId': cached});
+        final thread = projection is Map ? projection['thread'] : null;
+        final threadProject =
+            thread is Map ? thread['projectId']?.toString() : null;
+        final configured = projectId;
+        // Reuse only a thread from the configured project.
+        if (configured.isEmpty ||
+            threadProject == null ||
+            threadProject == configured) {
+          _applyProjection(cached, projection);
+          return cached;
+        }
       } catch (_) {
         // Cached thread is gone; launch a new one below.
       }
     }
-    if (_rpc == null) {
-      throw StateError('T3 Server nicht verbunden.');
-    }
+    final target = await _resolveLaunchTarget();
     final result =
-        await _rpc!.request('orchestration.launchThread', _launchPayload());
-    final threadId = (result as Map)['threadId']?.toString() ?? '';
+        await rpc.request('orchestration.launchThread', _launchPayload(target));
+    final threadId =
+        (result is Map ? result['threadId']?.toString() : null) ?? '';
     if (threadId.isNotEmpty) {
       await _hive.setSetting(AppConstants.keyT3ThreadId, threadId);
     }
     return threadId;
   }
 
-  Map<String, dynamic> _launchPayload() => {
+  /// Fills missing launch settings from the server and persists what it finds.
+  Future<({String projectId, String providerInstanceId, String model})>
+      _resolveLaunchTarget() async {
+    var project = projectId;
+    var instance = providerInstanceId;
+    var model = modelId;
+    if (project.isEmpty || instance.isEmpty || model.isEmpty) {
+      try {
+        final config = await fetchServerConfig();
+        if (project.isEmpty && config.projects.isNotEmpty) {
+          project = config.projects.first.id;
+        }
+        if (instance.isEmpty && config.providers.isNotEmpty) {
+          instance = config.providers.first.id;
+        }
+        final models = config.modelsForProvider(instance);
+        if (model.isEmpty && models.isNotEmpty) {
+          model = models.first.selectionId;
+        } else if (model.isEmpty && config.models.isNotEmpty) {
+          model = config.models.first.selectionId;
+        }
+        if (project.isNotEmpty) {
+          await _hive.setSetting(AppConstants.keyT3ProjectId, project);
+        }
+        if (instance.isNotEmpty) {
+          await _hive.setSetting(
+              AppConstants.keyT3ProviderInstanceId, instance);
+        }
+        if (model.isNotEmpty) {
+          await _hive.setSetting(AppConstants.keyT3ModelId, model);
+        }
+      } catch (e) {
+        _log.warning('T3 Code discovery failed', details: e);
+      }
+    }
+    if (project.isEmpty) {
+      throw StateError(
+          'T3: Kein Projekt konfiguriert. Bitte in den Einstellungen auswählen.');
+    }
+    if (instance.isEmpty) {
+      throw StateError(
+          'T3: Kein Provider konfiguriert. Bitte in den Einstellungen auswählen.');
+    }
+    if (model.isEmpty) {
+      throw StateError(
+          'T3: Kein Modell konfiguriert. Bitte in den Einstellungen auswählen.');
+    }
+    return (projectId: project, providerInstanceId: instance, model: model);
+  }
+
+  Map<String, dynamic> _launchPayload(
+          ({
+            String projectId,
+            String providerInstanceId,
+            String model
+          }) target) =>
+      {
         'commandId': 'free-localai-${DateTime.now().microsecondsSinceEpoch}',
-        'projectId': 'free_localai',
+        'projectId': target.projectId,
         'title': 'Free LocalAI Chat',
-        'modelSelection': {'instanceId': 'free_localai', 'model': 'local'},
+        'modelSelection': {
+          'instanceId': target.providerInstanceId,
+          'model': target.model,
+        },
         'runtimeMode': 'full-access',
         'interactionMode': 'default',
         'workspaceStrategy': {'type': 'root'},
@@ -288,11 +661,41 @@ class T3AgentService extends GetxService {
   }) {
     final session = _StreamSession(threadId: threadId, onToken: onToken);
     _sessions.add(session);
-    final input = <String, dynamic>{'threadId': threadId};
-    if (afterSequence != null && afterSequence > 0) {
-      input['afterSequence'] = afterSequence;
+    final rpc = _rpc;
+    if (rpc == null) {
+      _sessions.remove(session);
+      session.fail(StateError('T3 Server nicht verbunden.'));
+      return session;
     }
-    _rpc!.requestStream('orchestration.subscribeThread', input);
+    final input = <String, dynamic>{'threadId': threadId};
+    final after = afterSequence;
+    if (after != null && after > 0) {
+      input['afterSequence'] = after;
+    }
+    final stream = rpc.requestStream('orchestration.subscribeThread', input);
+    session.onCancel = stream.cancel;
+    unawaited(
+        stream.opened.future.timeout(_T3WsRpc.requestTimeout, onTimeout: () {
+      stream.cancel();
+      throw TimeoutException(
+          'T3 subscribeThread timed out', _T3WsRpc.requestTimeout);
+    }).then(
+      (_) => session.markSubscribed(),
+      onError: (Object error, StackTrace stackTrace) {
+        _sessions.remove(session);
+        session.fail(error, stackTrace);
+      },
+    ));
+    unawaited(stream.closed.future.then(
+      (_) {
+        _sessions.remove(session);
+        session.complete();
+      },
+      onError: (Object error, StackTrace stackTrace) {
+        _sessions.remove(session);
+        session.fail(error, stackTrace);
+      },
+    ));
     return session;
   }
 
@@ -305,12 +708,15 @@ class T3AgentService extends GetxService {
     final session = _subscribeSession(
         threadId: threadId, afterSequence: cachedSequence, onToken: onToken);
     try {
-      await _rpc!.request('orchestration.dispatchCommand',
+      await session.subscribed;
+      final rpc = _rpc;
+      if (rpc == null) throw StateError('T3 Server nicht verbunden.');
+      await rpc.request('orchestration.dispatchCommand',
           _dispatchPayload(threadId: threadId, text: text));
       return await session.done.future;
     } catch (e) {
-      _log.error('T3 Code dispatch failed', details: e);
-      return await session.done.future;
+      session.fail(e);
+      rethrow;
     } finally {
       session.complete();
       _sessions.remove(session);
@@ -337,19 +743,58 @@ class T3AgentService extends GetxService {
   }
 
   void _handleStreamItem(Map item) {
-    final sequence = (item['sequence'] as num?)?.toInt() ??
-        (item['snapshotSequence'] as num?)?.toInt() ??
-        _sequence;
-    if (sequence > _sequence) {
-      _sequence = sequence;
-      unawaited(_hive.setSetting(AppConstants.keyT3Sequence, _sequence));
-    }
     final kind = item['kind'];
     if (kind == 'snapshot') {
-      _applyProjection(item['projection']);
-    } else if (kind == 'event') {
-      final event = item['event'];
-      if (event is Map) _handleEvent(event);
+      final projection = item['projection'];
+      final threadId =
+          _threadIdOfProjection(projection) ?? cachedThreadId ?? '';
+      final sequence = (item['snapshotSequence'] as num?)?.toInt() ?? 0;
+      if (threadId.isNotEmpty) {
+        _recordSequence(threadId, sequence);
+        _seedTextFromProjection(threadId, projection);
+        _applyProjection(threadId, projection);
+      }
+      return;
+    }
+    if (kind != 'event') return;
+    final event = item['event'];
+    if (event is! Map) return;
+    final threadId = event['threadId']?.toString() ??
+        (event['payload'] is Map
+            ? (event['payload'] as Map)['threadId']?.toString()
+            : null) ??
+        '';
+    final sequence = (item['sequence'] as num?)?.toInt();
+    if (threadId.isNotEmpty && sequence != null) {
+      _recordSequence(threadId, sequence);
+    }
+    _handleEvent(event);
+  }
+
+  void _recordSequence(String threadId, int sequence) {
+    if (sequence <= 0) return;
+    if (sequence <= sequenceForThread(threadId)) return;
+    _sequenceByThreadId[threadId] = sequence;
+    _pendingSequenceWrites[threadId] = sequence;
+    // Throttle Hive writes: one write per thread per second, not per token.
+    _sequenceWriteTimer ??= Timer(_sequenceWriteDelay, () {
+      _sequenceWriteTimer = null;
+      unawaited(_flushSequenceWrites());
+    });
+  }
+
+  Future<void> _flushSequenceWrites() async {
+    _sequenceWriteTimer?.cancel();
+    _sequenceWriteTimer = null;
+    if (_pendingSequenceWrites.isEmpty) return;
+    final pending = Map<String, int>.of(_pendingSequenceWrites);
+    _pendingSequenceWrites.clear();
+    final cached = cachedThreadId;
+    for (final entry in pending.entries) {
+      await _hive.setSetting(_sequenceKey(entry.key), entry.value);
+      if (entry.key == cached) {
+        await _hive.setSetting(AppConstants.keyT3Sequence, entry.value);
+      }
     }
   }
 
@@ -357,46 +802,125 @@ class T3AgentService extends GetxService {
     final type = event['type'];
     final payload = event['payload'];
     if (payload is! Map) return;
+    final threadId =
+        event['threadId']?.toString() ?? payload['threadId']?.toString() ?? '';
+    if (threadId.isEmpty) return;
     switch (type) {
       case 'message.updated':
-        if (payload['role'] == 'assistant') {
-          for (final session in List<_StreamSession>.of(_sessions)) {
-            session.complete(text: payload['text']?.toString());
-          }
+        if (payload['role'] != 'assistant') break;
+        // `streaming: true` updates arrive while the answer is still growing;
+        // completing there would end the chat on the first token.
+        if (payload['streaming'] == true) break;
+        // A run can emit several final messages (tool steps); the terminal run
+        // event is the real end of the turn.
+        final text = payload['text']?.toString();
+        if (text != null && text.isNotEmpty) {
+          _lastFinalTextByThread[threadId] = text;
         }
+        if (_hasActiveRun(threadId)) break;
+        _completeThreadSessions(threadId, text: text);
         break;
       case 'turn-item.updated':
-        if (payload['type'] == 'assistant_message') {
-          final id = payload['id']?.toString();
-          final text = payload['text']?.toString() ?? '';
-          if (id == null) break;
-          final previous = _textByItemId[id] ?? '';
-          if (text.startsWith(previous)) {
-            final delta = text.substring(previous.length);
-            if (delta.isNotEmpty) {
-              _textByItemId[id] = text;
-              for (final session in _sessions) session.emit(delta);
-            }
-          } else if (previous.isEmpty && text.isNotEmpty) {
-            _textByItemId[id] = text;
-            for (final session in _sessions) session.emit(text);
-          }
+        if (payload['type'] != 'assistant_message') break;
+        final id = payload['id']?.toString();
+        final text = payload['text']?.toString() ?? '';
+        if (id == null) break;
+        final key = '$threadId/$id';
+        final previous = _textByItemId[key] ?? '';
+        if (text.startsWith(previous)) {
+          final delta = text.substring(previous.length);
+          if (delta.isEmpty) break;
+          _textByItemId[key] = text;
+          _emitThread(threadId, delta);
+        } else if (previous.isEmpty && text.isNotEmpty) {
+          _textByItemId[key] = text;
+          _emitThread(threadId, text);
         }
         break;
       case 'run.updated':
       case 'run.created':
-        if (_isTerminalRun(payload)) {
-          for (final session in List<_StreamSession>.of(_sessions)) {
-            session.complete();
-          }
+        final runId = payload['id']?.toString();
+        final runStatus = payload['status']?.toString() ?? '';
+        if (runId != null && runId.isNotEmpty) {
+          _runStatusByThread.putIfAbsent(threadId, () => {})[runId] = runStatus;
+        }
+        if (!_isTerminalRun(payload) || _hasActiveRun(threadId)) break;
+        if (runStatus == 'failed') {
+          _lastFinalTextByThread.remove(threadId);
+          _failThreadSessions(threadId, StateError('T3 run failed.'));
+        } else {
+          _completeThreadSessions(threadId,
+              text: _lastFinalTextByThread.remove(threadId));
         }
         break;
+      case 'thread.settled':
+        _runStatusByThread.remove(threadId);
+        _completeThreadSessions(threadId,
+            text: _lastFinalTextByThread.remove(threadId));
+        break;
+    }
+  }
+
+  void _emitThread(String threadId, String delta) {
+    for (final session in List<_StreamSession>.of(_sessions)) {
+      if (session.threadId == threadId) session.emit(delta);
+    }
+  }
+
+  void _completeThreadSessions(String threadId, {String? text}) {
+    final matching =
+        _sessions.where((session) => session.threadId == threadId).toList();
+    for (final session in matching) {
+      _sessions.remove(session);
+      session.complete(text: text);
+    }
+  }
+
+  void _failThreadSessions(String threadId, Object error) {
+    final matching =
+        _sessions.where((session) => session.threadId == threadId).toList();
+    for (final session in matching) {
+      _sessions.remove(session);
+      session.fail(error);
     }
   }
 
   bool _isTerminalRun(Map run) => _terminalRunStatuses.contains(run['status']);
 
-  void _applyProjection(Map? projection) {
+  bool _hasActiveRun(String threadId) {
+    final runs = _runStatusByThread[threadId];
+    if (runs == null) return false;
+    return runs.values.any((status) =>
+        status.isNotEmpty && !_terminalRunStatuses.contains(status));
+  }
+
+  String? _threadIdOfProjection(Map? projection) {
+    final thread = projection?['thread'];
+    final id = thread is Map ? thread['id']?.toString() : null;
+    return id == null || id.isEmpty ? null : id;
+  }
+
+  void _seedTextFromProjection(String threadId, Map? projection) {
+    if (projection == null) return;
+    for (final entry in [
+      ('turnItems', 'assistant_message', 'type'),
+      ('messages', 'assistant', 'role'),
+    ]) {
+      final items = projection[entry.$1];
+      if (items is! List) continue;
+      for (final item in items.whereType<Map>()) {
+        if (item[entry.$3] != entry.$2) continue;
+        final id = item['id']?.toString();
+        final text = item['text']?.toString();
+        if (id == null || text == null || text.isEmpty) continue;
+        final key = '$threadId/$id';
+        final existing = _textByItemId[key] ?? '';
+        if (text.length > existing.length) _textByItemId[key] = text;
+      }
+    }
+  }
+
+  void _applyProjection(String threadId, Map? projection) {
     if (projection == null) return;
     final thread = projection['thread'];
     if (thread is Map) {
@@ -404,10 +928,18 @@ class T3AgentService extends GetxService {
     }
     final runs = projection['runs'];
     if (runs is List && runs.isNotEmpty) {
+      final statuses = <String, String>{};
+      for (final run in runs.whereType<Map>()) {
+        final id = run['id']?.toString();
+        if (id == null || id.isEmpty) continue;
+        statuses[id] = run['status']?.toString() ?? '';
+      }
+      _runStatusByThread[threadId] = statuses;
       final sorted = runs.whereType<Map>().toList()
         ..sort((a, b) => _ordinalOf(a).compareTo(_ordinalOf(b)));
       currentSessionState.value = sorted.last['status']?.toString() ?? '';
     } else {
+      _runStatusByThread.remove(threadId);
       currentSessionState.value = 'idle';
     }
   }
@@ -418,6 +950,7 @@ class T3AgentService extends GetxService {
   void onClose() {
     _disposed = true;
     unawaited(disconnect());
+    if (_ownsHttpClient) _http.close();
     super.onClose();
   }
 }
@@ -427,6 +960,10 @@ class _StreamSession {
   _StreamSession({required this.threadId, void Function(String)? onToken})
       : _onToken = onToken {
     _controller = StreamController<String>.broadcast();
+    // Fire-and-forget subscriptions may never await these futures; mark their
+    // errors as handled while keeping them observable for real awaiters.
+    done.future.then((_) {}, onError: (Object _, StackTrace __) {});
+    _subscribed.future.then((_) {}, onError: (Object _, StackTrace __) {});
   }
 
   final String threadId;
@@ -434,8 +971,15 @@ class _StreamSession {
   final _text = StringBuffer();
   late final StreamController<String> _controller;
   final done = Completer<String>();
+  final _subscribed = Completer<void>();
+  void Function()? onCancel;
 
   Stream<String> get stream => _controller.stream;
+  Future<void> get subscribed => _subscribed.future;
+
+  void markSubscribed() {
+    if (!_subscribed.isCompleted) _subscribed.complete();
+  }
 
   void emit(String delta) {
     _text.write(delta);
@@ -443,11 +987,32 @@ class _StreamSession {
     if (!_controller.isClosed) _controller.add(delta);
   }
 
+  void _cancelStream() {
+    final cancel = onCancel;
+    onCancel = null;
+    cancel?.call();
+  }
+
   void complete({String? text}) {
+    if (!_subscribed.isCompleted) _subscribed.complete();
+    _cancelStream();
     if (done.isCompleted) return;
     final finalText = text != null && text.isNotEmpty ? text : _text.toString();
     done.complete(finalText);
     if (!_controller.isClosed) _controller.close();
+  }
+
+  void fail(Object error, [StackTrace? stackTrace]) {
+    if (!_subscribed.isCompleted) {
+      _subscribed.completeError(error, stackTrace);
+    }
+    _cancelStream();
+    if (done.isCompleted) return;
+    done.completeError(error, stackTrace);
+    if (!_controller.isClosed) {
+      _controller.addError(error, stackTrace);
+      _controller.close();
+    }
   }
 }
 
@@ -457,8 +1022,29 @@ class _RpcCall {
 }
 
 class _RpcStream {
-  _RpcStream(this.onDone);
-  final void Function() onDone;
+  _RpcStream(this.cancel) {
+    // The closed future is observed by the service; keep errors handled for
+    // streams nobody listens to.
+    closed.future.then((_) {}, onError: (Object _, StackTrace __) {});
+  }
+
+  final void Function() cancel;
+  final opened = Completer<void>();
+  final closed = Completer<void>();
+
+  void onChunk() {
+    if (!opened.isCompleted) opened.complete();
+  }
+
+  void onSuccess() {
+    if (!opened.isCompleted) opened.complete();
+    if (!closed.isCompleted) closed.complete();
+  }
+
+  void onError(Object error, [StackTrace? stackTrace]) {
+    if (!opened.isCompleted) opened.completeError(error, stackTrace);
+    if (!closed.isCompleted) closed.completeError(error, stackTrace);
+  }
 }
 
 /// Minimal Effect RPC-over-WebSocket client. Frames use the same envelopes as
@@ -467,6 +1053,8 @@ class _T3WsRpc {
   _T3WsRpc._(this._onFrame, this._onDisconnected);
 
   static const Duration _pingInterval = Duration(seconds: 5);
+  static const Duration _pingTimeout = Duration(seconds: 30);
+  static const Duration requestTimeout = Duration(seconds: 30);
 
   final void Function(Map frame) _onFrame;
   final void Function() _onDisconnected;
@@ -474,13 +1062,17 @@ class _T3WsRpc {
   T3WsChannel? _channel;
   StreamSubscription? _sub;
   Timer? _pingTimer;
+  DateTime _lastActivity = DateTime.now();
   int _nextId = 0;
   final Map<int, _RpcCall> _pending = {};
   final Map<int, _RpcStream> _streams = {};
   bool _closed = false;
+  bool _failed = false;
 
   int bytesSent = 0;
   int bytesReceived = 0;
+
+  bool get isClosed => _closed;
 
   static Future<_T3WsRpc> connect(
     T3WsConnector connector,
@@ -492,14 +1084,23 @@ class _T3WsRpc {
     rpc._channel = await connector(url);
     await rpc._channel!.ready;
     rpc._sub = rpc._channel!.messages.listen(rpc._onFrames,
-        onDone: rpc._onChannelClosed,
-        onError: (_) => rpc._onChannelClosed());
-    rpc._pingTimer = Timer.periodic(
-        _pingInterval, (_) => rpc._sendFrame({'_tag': 'Ping'}));
+        onDone: rpc._onChannelClosed, onError: (_) => rpc._onChannelClosed());
+    rpc._pingTimer = Timer.periodic(_pingInterval, (_) {
+      if (rpc._closed) return;
+      if (DateTime.now().difference(rpc._lastActivity) > _pingTimeout) {
+        // Dead socket: fail pending work, close and let the service reconnect.
+        unawaited(rpc.close().whenComplete(rpc._onDisconnected));
+        return;
+      }
+      rpc._sendFrame({'_tag': 'Ping'});
+    });
     return rpc;
   }
 
   Future<T> request<T>(String tag, [Map? payload]) {
+    if (_closed) {
+      return Future<T>.error(StateError('T3 connection closed.'));
+    }
     final id = _nextId++;
     final call = _RpcCall(Completer<dynamic>());
     _pending[id] = call;
@@ -510,12 +1111,20 @@ class _T3WsRpc {
       'payload': payload ?? const {},
       'headers': const [],
     });
-    return call.completer.future as Future<T>;
+    return call.completer.future.timeout(requestTimeout, onTimeout: () {
+      _pending.remove(id);
+      throw TimeoutException('T3 request $tag timed out', requestTimeout);
+    }) as Future<T>;
   }
 
-  void requestStream(String tag, Map payload) {
+  _RpcStream requestStream(String tag, Map payload) {
     final id = _nextId++;
-    _streams[id] = _RpcStream(() {});
+    final stream = _RpcStream(() => _cancelStream(id));
+    if (_closed) {
+      stream.onError(StateError('T3 connection closed.'));
+      return stream;
+    }
+    _streams[id] = stream;
     _sendFrame({
       '_tag': 'Request',
       'id': id,
@@ -523,15 +1132,23 @@ class _T3WsRpc {
       'payload': payload,
       'headers': const [],
     });
+    return stream;
+  }
+
+  void _cancelStream(int id) {
+    if (_streams.remove(id) == null) return;
+    _sendFrame({'_tag': 'Interrupt', 'requestId': id});
   }
 
   void _sendFrame(Map frame) {
+    if (_closed) return;
     final encoded = jsonEncode(frame);
     bytesSent += encoded.length;
     _channel?.send(encoded);
   }
 
   void _onFrames(String data) {
+    _lastActivity = DateTime.now();
     try {
       bytesReceived += data.length;
       final decoded = jsonDecode(data);
@@ -545,6 +1162,8 @@ class _T3WsRpc {
     if (frame is! Map) return;
     final tag = frame['_tag'];
     if (tag == 'Chunk') {
+      final id = frame['requestId'];
+      if (id is int) _streams[id]?.onChunk();
       final values = frame['values'];
       if (values is List) {
         for (final value in values) {
@@ -554,19 +1173,34 @@ class _T3WsRpc {
     } else if (tag == 'Exit') {
       final id = frame['requestId'];
       final exit = frame['exit'];
-      if (id != null && exit is Map) {
-        final call = _pending.remove(id);
-        if (call != null) {
-          if (exit['_tag'] == 'Success') {
+      if (id is! int || exit is! Map) return;
+      final call = _pending.remove(id);
+      if (call != null) {
+        if (exit['_tag'] == 'Success') {
+          if (!call.completer.isCompleted) {
             call.completer.complete(exit['value']);
-          } else {
-            call.completer.completeError(_errorOf(exit));
           }
+        } else if (!call.completer.isCompleted) {
+          call.completer.completeError(_errorOf(exit));
         }
-        _streams.remove(id);
+      }
+      final stream = _streams.remove(id);
+      if (stream != null) {
+        if (exit['_tag'] == 'Success') {
+          stream.onSuccess();
+        } else {
+          stream.onError(_errorOf(exit));
+        }
       }
     } else if (tag == 'Defect') {
       _failAll('Server-Defect: ${frame['defect']}');
+      _onDisconnected();
+    } else if (tag == 'Ping') {
+      final requestId = frame['requestId'];
+      _sendFrame({
+        '_tag': 'Pong',
+        if (requestId != null) 'requestId': requestId,
+      });
     }
   }
 
@@ -583,7 +1217,8 @@ class _T3WsRpc {
   }
 
   void _failAll(String reason) {
-    if (_closed) return;
+    if (_failed) return;
+    _failed = true;
     _closed = true;
     _pingTimer?.cancel();
     for (final call in _pending.values) {
@@ -594,7 +1229,9 @@ class _T3WsRpc {
     _pending.clear();
     final streams = List<_RpcStream>.of(_streams.values);
     _streams.clear();
-    for (final stream in streams) stream.onDone();
+    for (final stream in streams) {
+      stream.onError(StateError(reason));
+    }
   }
 
   void _onChannelClosed() {
@@ -604,9 +1241,8 @@ class _T3WsRpc {
   }
 
   Future<void> close() async {
-    _closed = true;
     _pingTimer?.cancel();
-    _sub?.cancel();
+    await _sub?.cancel();
     _failAll('Disconnected');
     await _channel?.close();
   }

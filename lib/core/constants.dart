@@ -15,6 +15,11 @@ class AppConstants {
   static const String keyT3Token = 't3_token';
   static const String keyT3ThreadId = 't3_thread_id';
   static const String keyT3Sequence = 't3_sequence';
+
+  /// Launch target on the T3 server: project, provider instance and model.
+  static const String keyT3ProjectId = 't3_project_id';
+  static const String keyT3ProviderInstanceId = 't3_provider_instance_id';
+  static const String keyT3ModelId = 't3_model_id';
   static const String keyCloudProvider =
       'cloud_provider'; // 'openai', 'anthropic', 'google', 'kimi'
   static const String keyOpenaiKey = 'openai_api_key';
