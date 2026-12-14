@@ -782,7 +782,9 @@ class ClusterService extends GetxService {
     }
     if (missing.isEmpty) return const [];
     if (isDesktopBridge) return missing;
-    final seen = await LlamaCluster.discover();
+    // A wedged platform discovery must not block the whole model load.
+    final seen = await LlamaCluster.discover()
+        .timeout(const Duration(seconds: 5), onTimeout: () => const []);
     var moved = 0;
     final unreachable = <ClusterWorker>[];
     for (final w in missing) {
@@ -880,7 +882,12 @@ class ClusterService extends GetxService {
   Future<bool> probeEndpoint(String endpoint) => _probe(endpoint);
 
   Future<bool> _probe(String endpoint) async {
-    if (!isDesktopBridge) return LlamaCluster.probe(endpoint);
+    // The native probe has no timeout of its own: cap it so a worker that is
+    // gone (or asleep) cannot stall a model load forever.
+    if (!isDesktopBridge) {
+      return LlamaCluster.probe(endpoint)
+          .timeout(const Duration(seconds: 5), onTimeout: () => false);
+    }
     final separator = endpoint.lastIndexOf(':');
     final host = separator > 0 ? endpoint.substring(0, separator) : '';
     final port =
@@ -958,14 +965,16 @@ class ClusterService extends GetxService {
 
     final modelMb = await File(modelPath).length() / (1024 * 1024);
     final needMb = modelMb * 1.1; // + KV cache and working buffers
-    _localSpeed ??= await _cachedBenchmark();
+    _localSpeed ??= await _cachedBenchmark()
+        .timeout(const Duration(seconds: 20), onTimeout: () => _unknownSpeed);
     // Free RAM: workers report theirs when they start. The master also runs
     // the app and the KV cache, so it offers less of its own. The integrated
     // GPU's share of the same physical RAM is subtracted first.
     final localRamMb = isDesktopBridge
         ? (localCpuDevice.value?.usableMemoryBytes.toDouble() ??
             _linuxAvailableRamMb())
-        : await LlamaCluster.localFreeRamMb();
+        : await LlamaCluster.localFreeRamMb().timeout(
+            const Duration(seconds: 10), onTimeout: () => 2048);
     // Mesh contribution policy: a device on a slow link (e.g. Tailscale over
     // mobile data) lends nothing while the model still fits on the other
     // devices — it only streams from the model.

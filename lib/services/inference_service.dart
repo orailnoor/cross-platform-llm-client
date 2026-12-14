@@ -144,8 +144,15 @@ class InferenceService extends GetxService {
       // then runs its share on the CPU.
       var clusterWorkers = 0;
       if (!isLiteRt && Get.isRegistered<ClusterService>()) {
+        // Last line of defence: cluster planning must never leave this load
+        // flag set forever (a wedged worker used to block every later load).
         clusterWorkers = await Get.find<ClusterService>()
-            .applyForNextLoad(modelPath, modelName: modelName);
+            .applyForNextLoad(modelPath, modelName: modelName)
+            .timeout(const Duration(seconds: 60), onTimeout: () {
+          Get.find<AppLogService>().error(
+              'Cluster planning timed out; loading on this device only');
+          return 0;
+        });
       }
 
       final requestedModelName = modelName ?? modelPath.split('/').last;

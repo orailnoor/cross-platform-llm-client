@@ -2058,6 +2058,9 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
       'freeRamMb': _freeRamMb(),
       'sinceMs': _sinceMs(),
       'generating': inference?.isGenerating.value ?? false,
+      // Lets a remote client tell "loading" apart from "no model".
+      'loading': inference?.isLoadingModel.value ?? false,
+      'loadingModel': inference?.loadingModelName.value ?? '',
       'split': cluster.splitSummary,
       'modelHost': modelHost.value?.controlEndpoint,
       ..._imageAdvert(),
