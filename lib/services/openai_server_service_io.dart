@@ -211,13 +211,15 @@ class OpenAiServerService {
           : null;
 
   /// Models other mesh devices currently offer, so clients of this server
-  /// (OpenCode, the web client, SDKs) can use them too.
+  /// (OpenCode, the web client, SDKs) can use them too. Image models are
+  /// excluded: the OpenAI endpoints here only serve text/chat.
   List<MeshHostedModel> get _meshModels {
     final mesh = _mesh;
     if (mesh == null || !mesh.clusterEnabled.value) {
       return const <MeshHostedModel>[];
     }
-    return mesh.hostedModels.where((m) => !m.isLocal).toList();
+    return MeshLogic.chatHostedModels(
+        mesh.hostedModels.where((m) => !m.isLocal).toList());
   }
 
   static const _meshGgufPrefix = 'mesh:gguf:';
@@ -655,6 +657,19 @@ class OpenAiServerService {
     if (!await _acquire(request, inference)) return;
     try {
       final body = await _readJson(request);
+      final requestedModel = (body['model'] as String?)?.trim();
+      // Mesh models are chat models; the completions endpoint only serves
+      // the local model, so never let such an id look routable here.
+      if (_isMeshModelId(requestedModel)) {
+        await _json(
+            request,
+            {
+              'error': 'Model "$requestedModel" is a mesh chat model; use '
+                  '/v1/chat/completions.'
+            },
+            status: HttpStatus.badRequest);
+        return;
+      }
       final prompt = body['prompt'];
       if (prompt is! String || prompt.trim().isEmpty) {
         await _json(request, {'error': 'prompt is required'},

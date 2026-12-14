@@ -467,6 +467,7 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
     masterId.value = null;
     modelHost.value = null;
     imageHost.value = null;
+    systemHost.value = null;
     nodes.removeWhere((n) => n.id != nodeId);
     await cluster.stopWorker();
     if (Get.isRegistered<NodeBackgroundService>()) {
@@ -2736,7 +2737,10 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
       return;
     }
     final inference = Get.find<InferenceService>();
-    if (inference.isGenerating.value || _busyServing.value) {
+    if (inference.isGenerating.value ||
+        inference.isLoadingModel.value ||
+        _busyServing.value ||
+        _reloading) {
       await _json(request, {'error': 'model busy'}, status: 429);
       return;
     }
@@ -3428,8 +3432,11 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
     if (selfHostsModel) return null; // local generation is faster
     final host = modelHost.value;
     if (host != null && host.id != nodeId && host.online) {
-      return host.controlEndpoint;
+      final endpoint = host.controlEndpoint;
+      if (endpoint != null) return endpoint;
     }
+    // A known model host without a control endpoint (e.g. an online remote
+    // node that has not reported one) must not hide the system model host.
     final system = systemHost.value;
     if (system != null && system.id != nodeId && system.online) {
       return system.controlEndpoint;

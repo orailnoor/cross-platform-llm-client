@@ -754,6 +754,15 @@ class MeshLogic {
     return out;
   }
 
+  /// The hosted models a chat/text endpoint can actually serve. Image models
+  /// have no text backend, so they are dropped even though the mesh UI still
+  /// lists them as hosted.
+  static List<MeshHostedModel> chatHostedModels(List<MeshHostedModel> models) =>
+      [
+        for (final m in models)
+          if (!m.isImage) m,
+      ];
+
   /// Nodes that should carry the model after a device disappears: every
   /// online, contributing node. The caller re-plans the split over these.
   static List<MeshNodeInfo> rebalanceCandidates(

@@ -249,6 +249,24 @@ void main() {
       expect(models.length, 2);
       expect(models.map((m) => m.isSystem), [false, true]);
     });
+
+    test('chatHostedModels drops image models', () {
+      final models = MeshLogic.hostedModels(
+        nodes: [
+          node('pc',
+              modelLoaded: true,
+              modelName: 'qwen.gguf',
+              imageLoaded: true,
+              imageName: 'sd.safetensors'),
+        ],
+        selfId: 'phone',
+      );
+      expect(models.map((m) => m.modelName), ['qwen.gguf', 'sd.safetensors']);
+      expect(
+        MeshLogic.chatHostedModels(models).map((m) => m.modelName),
+        ['qwen.gguf'],
+      );
+    });
   });
 
   group('model state normalization', () {

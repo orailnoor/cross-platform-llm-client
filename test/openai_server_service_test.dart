@@ -391,6 +391,63 @@ void main() {
       expect(mesh.lastModelName, 'Gemini Nano');
     });
   });
+
+  group('mesh-hosted image models', () {
+    late FakeInference fake;
+    late FakeMesh mesh;
+
+    setUp(() async {
+      fake = FakeInference();
+      Get.put<InferenceService>(fake);
+      mesh = FakeMesh(const [
+        MeshHostedModel(
+          nodeId: 'pc',
+          nodeName: 'Desktop',
+          modelName: 'qwen.gguf',
+          controlEndpoint: '10.0.0.2:50061',
+        ),
+        MeshHostedModel(
+          nodeId: 'pc',
+          nodeName: 'Desktop',
+          modelName: 'sd.safetensors',
+          isImage: true,
+          controlEndpoint: '10.0.0.2:50061',
+        ),
+      ]);
+      Get.put<MeshClusterService>(mesh);
+      await server.start(port: port);
+    });
+
+    tearDown(Get.reset);
+
+    Future<(int, String)> post(String path, Map<String, dynamic> body) async {
+      final req = await client
+          .openUrl('POST', Uri.parse('http://127.0.0.1:$port$path'));
+      req.headers.contentType = ContentType.json;
+      req.write(jsonEncode(body));
+      final res = await req.close();
+      return (res.statusCode, await res.transform(utf8.decoder).join());
+    }
+
+    test('does not advertise an image model as a chat model', () async {
+      final req = await client.openUrl(
+          'GET', Uri.parse('http://127.0.0.1:$port/v1/models'));
+      final res = await req.close();
+      final body = jsonDecode(await res.transform(utf8.decoder).join()) as Map;
+      final ids = [for (final m in body['data'] as List) (m as Map)['id']];
+      expect(ids, contains('mesh:gguf:qwen.gguf'));
+      expect(ids, isNot(contains('mesh:gguf:sd.safetensors')));
+    });
+
+    test('/v1/completions rejects mesh model ids', () async {
+      final (status, body) = await post('/v1/completions', {
+        'model': 'mesh:gguf:sd.safetensors',
+        'prompt': 'hi',
+      });
+      expect(status, HttpStatus.badRequest);
+      expect(body, contains('/v1/chat/completions'));
+    });
+  });
 }
 
 /// Minimal stand-in for InferenceService: tokens are emitted on a timer until
