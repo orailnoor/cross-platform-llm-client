@@ -43,6 +43,12 @@ class MeshNodeInfo {
   /// failover so another node can reload the model).
   String? modelPath;
 
+  /// How the loaded model is spread across devices right now, as reported
+  /// by the node that runs the split ("Pixel 8 72% · PC 28%"). Null when the
+  /// model isn't split, and kept from the last answer when an older peer
+  /// doesn't advertise the field at all.
+  String? splitSummary;
+
   /// Image generation (Stable Diffusion) state, independent of the text
   /// model above: one device can host both, and an image-only host must
   /// never be mistaken for a chat host.
@@ -77,6 +83,7 @@ class MeshNodeInfo {
     this.modelLoaded = false,
     this.modelName,
     this.modelPath,
+    this.splitSummary,
     this.imageModelLoaded = false,
     this.imageModelName,
     this.imageModelPath,
@@ -104,6 +111,7 @@ class MeshNodeInfo {
     bool? isMaster,
     bool? modelLoaded,
     String? modelName,
+    String? splitSummary,
     bool? imageModelLoaded,
     String? imageModelName,
     String? imageModelPath,
@@ -126,6 +134,7 @@ class MeshNodeInfo {
         modelLoaded: modelLoaded ?? this.modelLoaded,
         modelName: modelName ?? this.modelName,
         modelPath: modelPath ?? this.modelPath,
+        splitSummary: splitSummary ?? this.splitSummary,
         imageModelLoaded: imageModelLoaded ?? this.imageModelLoaded,
         imageModelName: imageModelName ?? this.imageModelName,
         imageModelPath: imageModelPath ?? this.imageModelPath,
@@ -315,6 +324,21 @@ class MeshLogic {
     if (value is! String) return null;
     final name = value.trim();
     return name.isEmpty ? null : name;
+  }
+
+  /// The split summary after a peer answer.
+  ///
+  /// [hasField] is false for older peers that don't advertise the field at
+  /// all: keep [known] then, so one short answer doesn't erase what an
+  /// announcement taught us. A peer that sends the field is authoritative,
+  /// including a null/empty value (the split ended, e.g. the model unloaded).
+  static String? mergeSplitSummary({
+    required bool hasField,
+    required Object? value,
+    String? known,
+  }) {
+    if (!hasField) return known;
+    return normalizeModelName(value);
   }
 
   /// System models advertised by a `/mesh/info` or announce payload.

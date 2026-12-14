@@ -126,6 +126,7 @@ class _ClusterViewState extends State<ClusterView> {
                 _SplitCard(shares: cluster.split),
                 const SizedBox(height: 16),
               ],
+              _MeshSplitCard(mesh: mesh),
               _nodesSection(context),
               const SizedBox(height: 16),
               _hostedModelsSection(context),
@@ -279,6 +280,7 @@ class _ClusterViewState extends State<ClusterView> {
               if (node.latencyMs != null) '${node.latencyMs} ms',
               _linkLabel(node.linkType),
               if (node.modelLoaded) 'hosts model',
+              if (node.splitSummary != null) 'split: ${node.splitSummary}',
               if (node.systemModels.isNotEmpty)
                 'offers ${node.systemModels.join(' + ')}',
               if (node.id != mesh.nodeId && node.rpcEndpoint != null)
@@ -340,31 +342,50 @@ class _ClusterViewState extends State<ClusterView> {
         if (node.latencyMs != null) '${node.latencyMs} ms',
         _linkLabel(node.linkType),
       ].join(' · '),
-      builder: (ctx) => Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          if (!node.isMaster)
-            PrimaryButton(
-              label: 'Make master',
-              icon: Icons.dns_rounded,
-              onPressed: () => Navigator.pop(ctx, 'master'),
-            ),
-          if (!node.isMaster) const SizedBox(height: 10),
-          if (node.controlEndpoint != null) ...[
+      builder: (ctx) => Obx(() {
+        // Follow the live node view so a split that changes while the sheet
+        // is open shows up here too.
+        final live =
+            mesh.nodes.firstWhereOrNull((n) => n.id == node.id) ?? node;
+        final split = live.splitSummary;
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (split != null) ...[
+              AppNotice('Model split: $split', icon: Icons.memory_rounded),
+              const SizedBox(height: 12),
+            ],
+            if (!live.isMaster)
+              PrimaryButton(
+                label: 'Make master',
+                icon: Icons.dns_rounded,
+                onPressed: () => Navigator.pop(ctx, 'master'),
+              ),
+            if (!live.isMaster) const SizedBox(height: 10),
+            if (live.controlEndpoint != null) ...[
+              TonalButton.neutral(
+                ctx,
+                label: 'Settings',
+                onTap: () => Navigator.pop(ctx, 'settings'),
+              ),
+              const SizedBox(height: 10),
+            ],
+            if (live.modelLoaded && live.id != mesh.nodeId) ...[
+              TonalButton.destructive(
+                ctx,
+                label: 'Unload model',
+                onTap: () => Navigator.pop(ctx, 'unload'),
+              ),
+              const SizedBox(height: 10),
+            ],
             TonalButton.neutral(
               ctx,
-              label: 'Settings',
-              onTap: () => Navigator.pop(ctx, 'settings'),
+              label: 'Remove device',
+              onTap: () => Navigator.pop(ctx, 'remove'),
             ),
-            const SizedBox(height: 10),
           ],
-          TonalButton.neutral(
-            ctx,
-            label: 'Remove device',
-            onTap: () => Navigator.pop(ctx, 'remove'),
-          ),
-        ],
-      ),
+        );
+      }),
     );
     if (action == 'master') {
       await mesh.setPreferredMaster(node.id);
@@ -375,6 +396,27 @@ class _ClusterViewState extends State<ClusterView> {
       }
     } else if (action == 'settings') {
       await _openRemoteSettings(node);
+    } else if (action == 'unload') {
+      if (!mounted) return;
+      final host =
+          mesh.nodes.firstWhereOrNull((n) => n.id == node.id) ?? node;
+      final ok = await confirmSheet(
+        context,
+        title: 'Unload model?',
+        message: '${host.name} stops hosting ${host.modelName ?? 'its model'}. '
+            'Chats fall back to another device if one can serve them.',
+        confirmLabel: 'Unload',
+        destructive: true,
+      );
+      if (!ok) return;
+      try {
+        await mesh.unloadRemote(nodeId: host.id, modelName: host.modelName);
+        showToast('Model unloaded', '${host.name} no longer hosts a model.',
+            tone: ToastTone.success);
+      } catch (e) {
+        showToast('Could not unload on ${host.name}', '$e',
+            tone: ToastTone.error, duration: const Duration(seconds: 6));
+      }
     } else if (action == 'remove') {
       final w = Get.find<ClusterService>().workers.firstWhereOrNull(
           (w) => '${w.host}:${w.port}' == node.rpcEndpoint);
@@ -895,6 +937,44 @@ class _SplitCard extends StatelessWidget {
             ]),
           ),
       ]),
+    );
+  }
+}
+
+/// The split as reported by the other devices. Without it a worker only sees
+/// the model as "hosted" somewhere and has no idea which devices carry how
+/// much of it.
+class _MeshSplitCard extends StatelessWidget {
+  final MeshClusterService mesh;
+  const _MeshSplitCard({required this.mesh});
+
+  @override
+  Widget build(BuildContext context) {
+    final t = AppTokens.of(context);
+    final nodes = [
+      for (final n in mesh.nodes)
+        if (n.id != mesh.nodeId && (n.splitSummary ?? '').isNotEmpty) n,
+    ];
+    if (nodes.isEmpty) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 16),
+      child: AppCard(
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text('Model split in the mesh', style: t.bodyStrong),
+          const SizedBox(height: 8),
+          for (final n in nodes)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 6),
+              child: Row(children: [
+                StatusDot(t.accent, size: 8),
+                const SizedBox(width: 8),
+                Expanded(child: Text(n.splitSummary!, style: t.caption)),
+                const SizedBox(width: 8),
+                Text(n.name, style: t.small),
+              ]),
+            ),
+        ]),
+      ),
     );
   }
 }

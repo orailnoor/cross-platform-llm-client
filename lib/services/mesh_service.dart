@@ -851,6 +851,7 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
               inference.loadedModelName.value.isEmpty
           ? null
           : inference.loadedModelName.value,
+      splitSummary: cluster.splitSummary,
       imageModelLoaded: imageLoaded && imageName != null,
       imageModelName: imageName,
       imageModelPath: imageLoaded ? localImage?.lastModelPath : null,
@@ -880,6 +881,7 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
         isMaster: false,
         modelLoaded: known?.modelLoaded ?? false,
         modelName: known?.modelName,
+        splitSummary: known?.splitSummary,
         imageModelLoaded: known?.imageModelLoaded ?? false,
         imageModelName: known?.imageModelName,
         imageModelPath: known?.imageModelPath,
@@ -911,6 +913,7 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
         modelLoaded: known?.modelLoaded ?? false,
         modelName: known?.modelName,
         modelPath: known?.modelPath,
+        splitSummary: known?.splitSummary,
         imageModelLoaded: known?.imageModelLoaded ?? false,
         imageModelName: known?.imageModelName,
         imageModelPath: known?.imageModelPath,
@@ -961,6 +964,9 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
     }
     keep.modelName ??= other.modelName;
     keep.modelPath ??= other.modelPath;
+    // Both views describe the same device; the one that knows the split wins
+    // (they are normally identical, but a worker view may never have it).
+    keep.splitSummary ??= other.splitSummary;
     if (!keep.imageModelLoaded && other.imageModelLoaded) {
       keep.imageModelLoaded = true;
       keep.imageModelName ??= other.imageModelName;
@@ -1272,6 +1278,7 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
         node.imageTaesdAvailable = false;
         node.imageGenerating = false;
         node.systemModels = const [];
+        node.splitSummary = null;
         _log('offline',
             deviceId: node.id,
             deviceName: node.name,
@@ -1306,7 +1313,15 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
     node.imageTaesdAvailable = info['imageTaesdAvailable'] == true;
     node.imageGenerating = info['imageGenerating'] == true;
     node.imageBackend = MeshLogic.normalizeModelName(info['imageBackend']);
-    node.systemModels = MeshLogic.systemModelsFrom(info['systemAi']);
+    // Older peers send neither field: keep what an announce taught us then.
+    if (info.containsKey('systemAi')) {
+      node.systemModels = MeshLogic.systemModelsFrom(info['systemAi']);
+    }
+    node.splitSummary = MeshLogic.mergeSplitSummary(
+      hasField: info.containsKey('split'),
+      value: info['split'],
+      known: node.splitSummary,
+    );
     // Older peers don't send it: keep the known value then, so a false
     // learned from an announcement isn't reset to true by a short answer.
     if (info.containsKey('canMaster')) {
@@ -1953,6 +1968,8 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
           await _handleLoadImage(request, body);
         case '/mesh/unload-image':
           await _handleUnloadImage(request, body);
+        case '/mesh/unload':
+          await _handleUnload(request, body);
         case '/mesh/chat':
           await _handleChat(request, body);
         case '/mesh/image':
@@ -2167,6 +2184,11 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
       if (body.containsKey('systemAi')) {
         known.systemModels = senderSystemModels;
       }
+      known.splitSummary = MeshLogic.mergeSplitSummary(
+        hasField: body.containsKey('split'),
+        value: body['split'],
+        known: known.splitSummary,
+      );
       known.imageModelLoaded = senderImageName != null;
       known.imageModelName = senderImageName;
       known.imageModelPath = senderImagePath;
@@ -2191,6 +2213,7 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
         modelLoaded: loaded,
         modelName: senderModelName,
         modelPath: senderModelPath,
+        splitSummary: MeshLogic.normalizeModelName(body['split']),
         imageModelLoaded: senderImageName != null,
         imageModelName: senderImageName,
         imageModelPath: senderImagePath,
@@ -2203,6 +2226,10 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
         pairedAtMs: DateTime.now().millisecondsSinceEpoch,
       ));
     }
+    // The sender may just have started offering a system model (or dropped
+    // one): re-point chat routing before anyone reads it, don't wait for the
+    // next probe.
+    _updateModelHost();
     _log('online',
         deviceId: senderId,
         deviceName: senderName,
@@ -2697,6 +2724,44 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
       'ok': !localImage.isModelLoaded.value,
       'loaded': localImage.isModelLoaded.value,
       'modelName': localImage.loadedModelName.value,
+    });
+  }
+
+  /// Unloads this device's text model on request of another node.
+  Future<void> _handleUnload(
+      HttpRequest request, Map<String, dynamic> body) async {
+    if (!Get.isRegistered<InferenceService>()) {
+      await _json(request, {'error': 'no inference on this device'},
+          status: HttpStatus.serviceUnavailable);
+      return;
+    }
+    final inference = Get.find<InferenceService>();
+    if (inference.isGenerating.value || _busyServing.value) {
+      await _json(request, {'error': 'model busy'}, status: 429);
+      return;
+    }
+    // The requester names the model it saw. If this device swapped models
+    // since then, refuse (409) instead of unloading the wrong one.
+    final requested = MeshLogic.normalizeModelName(body['modelName']);
+    final loadedName =
+        MeshLogic.normalizeModelName(inference.loadedModelName.value);
+    if (requested != null && requested != loadedName) {
+      await _json(request, {
+        'error': 'model not loaded here',
+        'requested': requested,
+        'loaded': loadedName,
+      }, status: HttpStatus.conflict);
+      return;
+    }
+    final wasLoaded = inference.isModelLoaded.value;
+    await inference.unloadModel();
+    _rebuildNodes();
+    await _announceToPeers();
+    await _json(request, {
+      'ok': !inference.isModelLoaded.value,
+      'loaded': inference.isModelLoaded.value,
+      'wasLoaded': wasLoaded,
+      'modelName': loadedName,
     });
   }
 
@@ -3213,6 +3278,7 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
         'modelName':
             loaded ? MeshLogic.normalizeModelName(inference.loadedModelName.value) : null,
         'modelPath': modelPathOverride ?? _modelPath(),
+        'split': Get.find<ClusterService>().splitSummary,
         'systemAi': _systemAiJson(),
         ..._imageAdvert(),
         'canMaster': ClusterService.canBeMaster,
@@ -3700,6 +3766,24 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
     }
     return _postControl(endpoint, '/mesh/unload-image', const {},
         timeout: const Duration(seconds: 30));
+  }
+
+  /// Asks another mesh device to unload its text model. [modelName] makes the
+  /// host refuse (409) when it swapped models since we last probed it.
+  Future<Map<String, dynamic>> unloadRemote({
+    required String nodeId,
+    String? modelName,
+  }) async {
+    final endpoint = _endpointFor(nodeId);
+    if (endpoint == null) {
+      throw Exception('${_name(nodeId)} is not reachable right now');
+    }
+    return _postControl(
+      endpoint,
+      '/mesh/unload',
+      {if (modelName != null) 'modelName': modelName},
+      timeout: const Duration(seconds: 30),
+    );
   }
 
   /// Generates an image on an explicit mesh node, failing over to other

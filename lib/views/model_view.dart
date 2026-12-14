@@ -1839,7 +1839,7 @@ class ModelView extends GetView<ModelController> {
           ]);
         }
         return AppGroup(children: [
-          for (final m in models) _meshModelRow(mesh, settings, m),
+          for (final m in models) _meshModelRow(context, mesh, settings, m),
         ]);
       }),
     ];
@@ -1847,8 +1847,8 @@ class ModelView extends GetView<ModelController> {
 
   /// One row per model hosted elsewhere. All devices serving it are listed;
   /// offline ones are marked instead of silently disappearing.
-  Widget _meshModelRow(
-      MeshClusterService mesh, SettingsController settings, MeshHostedModel m) {
+  Widget _meshModelRow(BuildContext context, MeshClusterService mesh,
+      SettingsController settings, MeshHostedModel m) {
     final hosts = MeshLogic.modelHosts(
         nodes: mesh.nodes,
         modelName: m.modelName,
@@ -1871,6 +1871,9 @@ class ModelView extends GetView<ModelController> {
         : m.isImage
             ? 'image model'
             : 'hosted model';
+    // A text model hosted elsewhere can be unloaded there; system models
+    // have nothing to unload and image models have their own sheet.
+    final canUnload = !m.isSystem && !m.isImage && online.isNotEmpty;
     return AppRow(
       icon: m.isSystem
           ? Icons.auto_awesome_rounded
@@ -1879,9 +1882,19 @@ class ModelView extends GetView<ModelController> {
               : Icons.memory_rounded,
       title: m.modelName,
       subtitle: '$hostLabel · $kindLabel · mesh',
-      trailing: selected
-          ? const Icon(Icons.check_circle_rounded,
-              size: 20, color: Color(0xFF34C759))
+      trailing: selected || canUnload
+          ? Row(mainAxisSize: MainAxisSize.min, children: [
+              if (selected)
+                const Icon(Icons.check_circle_rounded,
+                    size: 20, color: Color(0xFF34C759)),
+              if (canUnload)
+                IconButton(
+                  tooltip: 'Unload on ${online.first.name}',
+                  visualDensity: VisualDensity.compact,
+                  icon: const Icon(Icons.stop_circle_outlined, size: 20),
+                  onPressed: () => _unloadTextOnNode(context, mesh, online.first),
+                ),
+            ])
           : null,
       onTap: () async {
         await settings.selectMeshModel(
@@ -2030,6 +2043,28 @@ class ModelView extends GetView<ModelController> {
           tone: ToastTone.error);
     } finally {
       busy.remove(node.id);
+    }
+  }
+
+  /// Unloads a text model hosted on another mesh device, after confirming.
+  Future<void> _unloadTextOnNode(
+      BuildContext context, MeshClusterService mesh, MeshNodeInfo node) async {
+    final ok = await confirmSheet(
+      context,
+      title: 'Unload model?',
+      message: '${node.name} stops hosting ${node.modelName ?? 'its model'}. '
+          'Chats fall back to another device if one can serve them.',
+      confirmLabel: 'Unload',
+      destructive: true,
+    );
+    if (!ok) return;
+    try {
+      await mesh.unloadRemote(nodeId: node.id, modelName: node.modelName);
+      showToast('Model unloaded', '${node.name} no longer hosts a model.',
+          tone: ToastTone.success);
+    } catch (e) {
+      showToast('Could not unload on ${node.name}', '$e',
+          tone: ToastTone.error, duration: const Duration(seconds: 6));
     }
   }
 

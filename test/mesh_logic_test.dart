@@ -15,6 +15,7 @@ MeshNodeInfo node(
   String? imageBackend,
   bool imageGenerating = false,
   List<String> systemModels = const [],
+  String? splitSummary,
   String? controlEndpoint,
 }) =>
     MeshNodeInfo(
@@ -24,6 +25,7 @@ MeshNodeInfo node(
       linkType: link,
       modelLoaded: modelLoaded,
       modelName: modelName,
+      splitSummary: splitSummary,
       imageModelLoaded: imageLoaded,
       imageModelName: imageName,
       imageBackend: imageBackend,
@@ -275,6 +277,45 @@ void main() {
       expect(MeshLogic.systemModelsFrom({'models': ['Gemini Nano']}), isEmpty);
       expect(MeshLogic.systemModelsFrom({'available': true}), isEmpty);
     });
+
+    test('mergeSplitSummary keeps known state for older peers', () {
+      const known = 'Pixel 8 72% · PC 28%';
+      // Older peers don't advertise the field at all: keep what we know.
+      expect(
+        MeshLogic.mergeSplitSummary(
+            hasField: false, value: null, known: known),
+        known,
+      );
+      // A peer that sends the field is authoritative, including "no split".
+      expect(
+        MeshLogic.mergeSplitSummary(
+            hasField: true, value: null, known: known),
+        isNull,
+      );
+      expect(
+        MeshLogic.mergeSplitSummary(hasField: true, value: '', known: known),
+        isNull,
+      );
+      expect(
+        MeshLogic.mergeSplitSummary(
+            hasField: true, value: ' A 60% · B 40% ', known: known),
+        'A 60% · B 40%',
+      );
+      expect(
+        MeshLogic.mergeSplitSummary(hasField: true, value: 7, known: known),
+        isNull,
+      );
+    });
+
+    test('splitSummary survives copyWith and unrelated updates', () {
+      const summary = 'Pixel 8 72% · PC 28%';
+      final n = node('pc', modelLoaded: true, splitSummary: summary);
+      expect(n.splitSummary, summary);
+      final offline = n.copyWith(state: NodeState.offline);
+      expect(offline.splitSummary, summary);
+      expect(offline.state, NodeState.offline);
+      expect(node('worker').splitSummary, isNull);
+    });
   });
 
   group('modelHosts', () {
@@ -393,6 +434,20 @@ void main() {
       expect(targets.single.nodeId, 'ipad');
       expect(targets.single.systemMode, isTrue);
       expect(targets.single.modelName, 'Apple Intelligence');
+    });
+
+    test('a system-only host never looks like a GGUF host', () {
+      final nodes = [
+        node('phone',
+            systemModels: ['Gemini Nano'], controlEndpoint: '10.0.0.2:1'),
+      ];
+      expect(MeshLogic.chatTargets(nodes: nodes, selfId: 'me'), isEmpty);
+      final system = MeshLogic.chatTargets(
+          nodes: nodes, selfId: 'me', systemMode: true);
+      expect(system.single.nodeId, 'phone');
+      expect(system.single.systemMode, isTrue);
+      expect(system.single.modelName, 'Gemini Nano',
+          reason: 'a null model name resolves to the offered system model');
     });
 
     test('a null model name accepts any loaded model', () {

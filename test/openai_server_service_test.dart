@@ -6,6 +6,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
 import 'package:privatelm/services/inference_service.dart';
+import 'package:privatelm/services/mesh/mesh_logic.dart';
+import 'package:privatelm/services/mesh_service.dart';
 import 'package:privatelm/services/openai_server_service_io.dart';
 import 'package:privatelm/services/system_ai_service.dart';
 
@@ -308,6 +310,86 @@ void main() {
       expect(status, HttpStatus.serviceUnavailable);
       expect(body, contains('Gemini Nano'));
     });
+
+    test('re-checks a cached "unavailable" before refusing', () async {
+      mockChannel(available: false);
+      await system.refreshAvailability();
+      expect(system.availability.value?.available, isFalse);
+      // The model was installed since the cached answer: the request asks
+      // the platform again instead of refusing from the cache.
+      mockChannel(available: true);
+      final (status, _) = await postChat(jsonEncode({
+        'model': 'gemini-nano',
+        'messages': [
+          {'role': 'user', 'content': 'hi'}
+        ],
+      }));
+      expect(status, 200);
+    });
+
+    test('an ERROR result becomes an API error, not a reply', () async {
+      mockChannel(available: true, reply: 'ERROR: model crashed');
+      final (status, body) = await postChat(jsonEncode({
+        'model': 'gemini-nano',
+        'messages': [
+          {'role': 'user', 'content': 'hi'}
+        ],
+      }));
+      expect(status, HttpStatus.serviceUnavailable);
+      expect(body, contains('model crashed'));
+    });
+  });
+
+  group('mesh-hosted system models', () {
+    const json = {'Content-Type': 'application/json'};
+    late FakeInference fake;
+    late FakeMesh mesh;
+
+    setUp(() async {
+      fake = FakeInference();
+      Get.put<InferenceService>(fake);
+      mesh = FakeMesh(const [
+        MeshHostedModel(
+          nodeId: 'phone',
+          nodeName: 'Pixel 8',
+          modelName: 'Gemini Nano',
+          isSystem: true,
+          controlEndpoint: '10.0.0.2:50061',
+        ),
+      ]);
+      Get.put<MeshClusterService>(mesh);
+      await server.start(port: port);
+    });
+
+    tearDown(Get.reset);
+
+    Future<Map> getJson(String path) async {
+      final req =
+          await client.openUrl('GET', Uri.parse('http://127.0.0.1:$port$path'));
+      final res = await req.close();
+      return jsonDecode(await res.transform(utf8.decoder).join()) as Map;
+    }
+
+    test('lists a remote system model with a stable id', () async {
+      final body = await getJson('/v1/models');
+      final ids = [for (final m in body['data'] as List) (m as Map)['id']];
+      expect(ids, contains('mesh:system:Gemini Nano'));
+    });
+
+    test('routes a mesh:system id to the host in system mode', () async {
+      final res = await send('POST', '/v1/chat/completions',
+          headers: json,
+          body: jsonEncode({
+            'model': 'mesh:system:Gemini Nano',
+            'messages': [
+              {'role': 'user', 'content': 'Hallo'}
+            ],
+          }));
+      expect(res.statusCode, 200);
+      expect(mesh.lastNodeId, 'phone');
+      expect(mesh.lastSystemMode, isTrue);
+      expect(mesh.lastModelName, 'Gemini Nano');
+    });
   });
 }
 
@@ -372,6 +454,45 @@ class FakeInference extends GetxService implements InferenceService {
     isGenerating.value = false;
     generationSource.value = '';
     if (_stopped != null && !_stopped!.isCompleted) _stopped!.complete();
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+/// Minimal stand-in for MeshClusterService: advertises remote models and
+/// records how the OpenAI server routes a chat request to the mesh.
+class FakeMesh extends GetxService implements MeshClusterService {
+  @override
+  final clusterEnabled = true.obs;
+
+  final List<MeshHostedModel> models;
+
+  FakeMesh(this.models);
+
+  String? lastNodeId;
+  bool? lastSystemMode;
+  String? lastModelName;
+
+  @override
+  List<MeshHostedModel> get hostedModels => models;
+
+  @override
+  Future<String> generateRemoteTo({
+    required String nodeId,
+    required bool systemMode,
+    String? modelName,
+    required String prompt,
+    String? systemPrompt,
+    List<Map<String, String>>? conversationHistory,
+    int? maxTokens,
+    void Function(String token)? onToken,
+  }) async {
+    lastNodeId = nodeId;
+    lastSystemMode = systemMode;
+    lastModelName = modelName;
+    onToken?.call('remote ');
+    return 'remote answer';
   }
 
   @override
