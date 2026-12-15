@@ -11,6 +11,7 @@ export default function Chat() {
   const [sessions, setSessions] = useState<any[]>([]);
   const [showSessions, setShowSessions] = useState(false);
   const [model, setModel] = useState("");
+  const [agent, setAgent] = useState(true);
   const [err, setErr] = useState("");
   const bottom = useRef<HTMLDivElement>(null);
 
@@ -47,12 +48,19 @@ export default function Chat() {
             copy[copy.length - 1] = { ...copy[copy.length - 1], reasoning: (copy[copy.length - 1].reasoning || "") + (e.text || "") };
             return copy;
           });
+        } else if (e.type === "tool") {
+          setMsgs((m) => {
+            const copy = [...m];
+            const last = copy[copy.length - 1];
+            copy[copy.length - 1] = { ...last, content: last.content + `⚙️ ${e.name}(${JSON.stringify(e.args ?? {})})\n` };
+            return copy;
+          });
         } else if (e.type === "error") {
           setErr(e.error || "Fehler");
         } else if (e.type === "done") {
           loadSessions();
         }
-      });
+      }, agent);
     } catch (e) {
       setErr(String(e));
     } finally {
@@ -83,6 +91,12 @@ export default function Chat() {
           + Neu
         </button>
         <span className="ml-auto truncate text-[10px] text-gray-500">{model || "auto-routing"}</span>
+        <button
+          onClick={() => setAgent((v) => !v)}
+          className={`rounded-lg border px-2 py-1 text-[10px] ${agent ? "border-cyan-700 text-cyan-300" : "border-[#1f2a37] text-gray-500"}`}
+        >
+          Agent {agent ? "an" : "aus"}
+        </button>
       </div>
 
       {showSessions && (

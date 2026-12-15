@@ -567,6 +567,87 @@ class ChatIn(BaseModel):
     message: str
     session_id: Optional[int] = None
     model: Optional[str] = None
+    agent: bool = True
+
+
+# ── Agent-Tools für den Chat (Function Calling über LiteLLM) ──────────────
+TOOL_SCHEMA = [
+    {"type": "function", "function": {
+        "name": "system_status", "description": "CPU, RAM, Speicher, lokaler Modellstatus und Worker-Status abfragen",
+        "parameters": {"type": "object", "properties": {}}}},
+    {"type": "function", "function": {
+        "name": "memory_search", "description": "Langzeitgedächtnis durchsuchen (Volltext)",
+        "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}}},
+    {"type": "function", "function": {
+        "name": "memory_add", "description": "Fakt dauerhaft ins Langzeitgedächtnis speichern",
+        "parameters": {"type": "object", "properties": {
+            "title": {"type": "string"}, "content": {"type": "string"}, "tags": {"type": "string"}},
+            "required": ["title", "content"]}}},
+    {"type": "function", "function": {
+        "name": "task_list", "description": "Aufgaben und Zeitpläne auflisten",
+        "parameters": {"type": "object", "properties": {}}}},
+    {"type": "function", "function": {
+        "name": "task_create", "description": "Neue Aufgabe anlegen (kind: agent führt Hermes aus, shell führt Befehl aus, check ist Systemcheck)",
+        "parameters": {"type": "object", "properties": {
+            "name": {"type": "string"}, "prompt": {"type": "string"},
+            "kind": {"type": "string", "enum": ["agent", "shell", "check"]},
+            "schedule": {"type": "string", "description": "Cron, z. B. 0 8 * * *"}},
+            "required": ["name", "prompt"]}}},
+    {"type": "function", "function": {
+        "name": "device_status", "description": "NAS, Smartphone und 3D-Drucker prüfen",
+        "parameters": {"type": "object", "properties": {}}}},
+]
+
+
+def execute_tool(name: str, args: dict) -> str:
+    """Führt ein Chat-Tool aus. Bewusst ohne beliebigen Shell-Zugriff."""
+    if name == "system_status":
+        vm = psutil.virtual_memory()
+        du = psutil.disk_usage("/")
+        workers = []
+        try:
+            workers = json.loads(setting("last_worker_check") or "[]")
+        except json.JSONDecodeError:
+            pass
+        return json.dumps({
+            "cpu_percent": psutil.cpu_percent(interval=0.2), "cores": psutil.cpu_count(),
+            "mem_percent": vm.percent, "mem_available_mb": round(vm.available / 1048576),
+            "disk_percent": du.percent, "disk_free_gb": round(du.free / 1e9, 1),
+            "local_model": local_health(), "workers": workers,
+        }, ensure_ascii=False)
+    if name == "memory_search":
+        q = str(args.get("query", "")).strip()
+        with db() as conn:
+            try:
+                rows = conn.execute(
+                    "SELECT m.title, m.content, m.tags FROM memories_fts f JOIN memories m ON m.id=f.rowid "
+                    "WHERE memories_fts MATCH ? ORDER BY rank LIMIT 10", (q,)).fetchall()
+            except sqlite3.OperationalError:
+                rows = []
+        return json.dumps([dict(r) for r in rows], ensure_ascii=False) if rows else "Keine Treffer."
+    if name == "memory_add":
+        with db() as conn:
+            conn.execute("INSERT INTO memories(title,content,tags,created_at,updated_at) VALUES(?,?,?,?,?)",
+                         (str(args.get("title", ""))[:200], str(args.get("content", "")),
+                          str(args.get("tags", "")), now(), now()))
+        return "Memory gespeichert."
+    if name == "task_list":
+        with db() as conn:
+            rows = conn.execute("SELECT id,name,kind,schedule,enabled,last_status FROM tasks ORDER BY id DESC LIMIT 30").fetchall()
+        return json.dumps([dict(r) for r in rows], ensure_ascii=False)
+    if name == "task_create":
+        with db() as conn:
+            cur = conn.execute("INSERT INTO tasks(name,prompt,kind,schedule,enabled,created_at) VALUES(?,?,?,?,1,?)",
+                               (str(args.get("name", "Task")), str(args.get("prompt", "")),
+                                args.get("kind", "agent") if args.get("kind") in ("agent", "shell", "check") else "agent",
+                                str(args.get("schedule", "")), now()))
+            tid = cur.lastrowid
+        if args.get("schedule"):
+            schedule_task(tid, str(args["schedule"]), True)
+        return f"Aufgabe {tid} angelegt."
+    if name == "device_status":
+        return json.dumps(asyncio.run(check_devices()), ensure_ascii=False)
+    return f"Unbekanntes Tool: {name}"
 
 
 def require_auth(request: Request) -> None:
@@ -714,32 +795,70 @@ async def chat(data: ChatIn):
         yield sse({"type": "start", "session_id": sid, "model": model})
         try:
             async with httpx.AsyncClient(timeout=httpx.Timeout(600, connect=10)) as c:
-                async with c.stream("POST", f"{LITELLM_URL}/v1/chat/completions",
-                                    json=payload, headers=litellm_headers()) as r:
-                    if r.status_code != 200:
-                        body = (await r.aread()).decode(errors="replace")[:800]
-                        yield sse({"type": "error", "error": f"LiteLLM HTTP {r.status_code}: {body}"})
-                        return
-                    async for line in r.aiter_lines():
-                        if not line.startswith("data:"):
+                if data.agent:
+                    # Agenten-Schleife: Modell darf Tools aufrufen, Ergebnisse fließen zurück
+                    messages = [{"role": "system", "content": system}, *history]
+                    for step in range(6):
+                        body: dict[str, Any] = {"model": model, "messages": messages, "max_tokens": 1024}
+                        if step < 5:
+                            body["tools"] = TOOL_SCHEMA
+                            body["tool_choice"] = "auto"
+                        r = await c.post(f"{LITELLM_URL}/v1/chat/completions",
+                                         json=body, headers=litellm_headers())
+                        if r.status_code != 200:
+                            yield sse({"type": "error", "error": f"LiteLLM HTTP {r.status_code}: {r.text[:500]}"})
+                            return
+                        obj = r.json()
+                        usage_rec = obj.get("usage") or usage_rec
+                        msg = obj["choices"][0]["message"]
+                        calls = msg.get("tool_calls") or []
+                        if calls:
+                            messages.append({"role": "assistant", "content": msg.get("content") or "",
+                                             "tool_calls": calls})
+                            for tc in calls:
+                                fn = tc["function"]["name"]
+                                try:
+                                    targs = json.loads(tc["function"].get("arguments") or "{}")
+                                except json.JSONDecodeError:
+                                    targs = {}
+                                yield sse({"type": "tool", "name": fn, "args": targs})
+                                try:
+                                    result = await asyncio.to_thread(execute_tool, fn, targs)
+                                except Exception as e:  # noqa: BLE001
+                                    result = f"Tool-Fehler: {e}"
+                                messages.append({"role": "tool", "tool_call_id": tc["id"],
+                                                 "content": str(result)[:6000]})
                             continue
-                        chunk = line[5:].strip()
-                        if chunk == "[DONE]":
-                            break
-                        try:
-                            obj = json.loads(chunk)
-                        except json.JSONDecodeError:
-                            continue
-                        if obj.get("usage"):
-                            usage_rec = obj["usage"]
-                        d = (obj.get("choices") or [{}])[0].get("delta", {}) or {}
-                        reasoning = d.get("reasoning_content") or d.get("reasoning") or ""
-                        if reasoning:
-                            yield sse({"type": "reasoning", "text": reasoning})
-                        delta = d.get("content") or ""
-                        if delta:
-                            full += delta
-                            yield sse({"type": "delta", "text": delta})
+                        full = msg.get("content") or ""
+                        yield sse({"type": "delta", "text": full})
+                        break
+                else:
+                    async with c.stream("POST", f"{LITELLM_URL}/v1/chat/completions",
+                                        json=payload, headers=litellm_headers()) as r:
+                        if r.status_code != 200:
+                            body = (await r.aread()).decode(errors="replace")[:800]
+                            yield sse({"type": "error", "error": f"LiteLLM HTTP {r.status_code}: {body}"})
+                            return
+                        async for line in r.aiter_lines():
+                            if not line.startswith("data:"):
+                                continue
+                            chunk = line[5:].strip()
+                            if chunk == "[DONE]":
+                                break
+                            try:
+                                obj = json.loads(chunk)
+                            except json.JSONDecodeError:
+                                continue
+                            if obj.get("usage"):
+                                usage_rec = obj["usage"]
+                            d = (obj.get("choices") or [{}])[0].get("delta", {}) or {}
+                            reasoning = d.get("reasoning_content") or d.get("reasoning") or ""
+                            if reasoning:
+                                yield sse({"type": "reasoning", "text": reasoning})
+                            delta = d.get("content") or ""
+                            if delta:
+                                full += delta
+                                yield sse({"type": "delta", "text": delta})
         except Exception as e:  # noqa: BLE001
             yield sse({"type": "error", "error": str(e)[:500]})
         finally:

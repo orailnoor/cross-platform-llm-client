@@ -21,18 +21,19 @@ export const api = {
   me: () => request("/api/me"),
 };
 
-export type StreamEvent = { type: "start" | "delta" | "reasoning" | "error" | "done"; text?: string; error?: string; session_id?: number; model?: string };
+export type StreamEvent = { type: "start" | "delta" | "reasoning" | "tool" | "error" | "done"; text?: string; error?: string; session_id?: number; model?: string; name?: string; args?: Record<string, unknown> };
 
 export async function streamChat(
   message: string,
   sessionId: number | null,
   onEvent: (e: StreamEvent) => void,
+  agent = true,
 ): Promise<void> {
   const r = await fetch("/api/chat", {
     method: "POST",
     credentials: "include",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ message, session_id: sessionId }),
+    body: JSON.stringify({ message, session_id: sessionId, agent }),
   });
   if (!r.ok || !r.body) throw new Error(await r.text());
   const reader = r.body.getReader();
