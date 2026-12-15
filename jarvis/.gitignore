@@ -1,0 +1,13 @@
+web/node_modules/
+web/dist/
+deploy/web-dist/
+deploy/*.tar.gz
+.secrets/
+*.local
+__pycache__/
+*.pyc
+core/venv/
+*.db
+*.db-wal
+*.db-shm
+web/tsconfig.tsbuildinfo

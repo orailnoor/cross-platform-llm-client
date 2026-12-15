@@ -1,0 +1,19 @@
+[Unit]
+Description=JARVIS Core (Agent-Backend, Scheduler, Memory, Web-API)
+After=network-online.target jarvis-litellm.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=jarvis
+Group=jarvis
+EnvironmentFile=/opt/jarvis/secrets/jarvis.env
+EnvironmentFile=-/opt/jarvis/secrets/providers.env
+WorkingDirectory=/opt/jarvis/core
+ExecStart=/opt/jarvis/core/venv/bin/uvicorn app:app --host 0.0.0.0 --port 7000 --proxy-headers
+Restart=always
+RestartSec=5
+MemoryMax=2G
+
+[Install]
+WantedBy=multi-user.target

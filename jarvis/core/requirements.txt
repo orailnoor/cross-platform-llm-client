@@ -1,0 +1,9 @@
+fastapi
+uvicorn[standard]
+httpx
+apscheduler
+psutil
+jinja2
+python-multipart
+pydantic
+mcp

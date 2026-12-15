@@ -1,0 +1,30 @@
+services:
+  # LiteLLM-Router – nutzt Host-Netzwerk, um die lokale KI-Anwendung auf 127.0.0.1:8090 zu erreichen.
+  litellm:
+    image: ghcr.io/berriai/litellm:main-stable
+    network_mode: host
+    command:
+      - "--config"
+      - "/opt/jarvis/litellm/config.yaml"
+      - "--host"
+      - "127.0.0.1"
+      - "--port"
+      - "4000"
+    env_file:
+      - /opt/jarvis/secrets/jarvis.env
+      - /opt/jarvis/secrets/providers.env
+    volumes:
+      - /opt/jarvis/litellm:/opt/jarvis/litellm:ro
+    restart: unless-stopped
+
+  # JARVIS-Core (API + PWA) – Port 7000, TLS macht nginx auf dem Host.
+  jarvis-core:
+    build: ../core
+    network_mode: host
+    env_file:
+      - /opt/jarvis/secrets/jarvis.env
+      - /opt/jarvis/secrets/providers.env
+    volumes:
+      - /opt/jarvis:/opt/jarvis
+      - /home/jarvis/.hermes:/home/jarvis/.hermes
+    restart: unless-stopped

@@ -1,0 +1,20 @@
+[Unit]
+Description=JARVIS LiteLLM Modell-Router
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=jarvis
+Group=jarvis
+EnvironmentFile=/opt/jarvis/secrets/jarvis.env
+EnvironmentFile=-/opt/jarvis/secrets/providers.env
+WorkingDirectory=/opt/jarvis/litellm
+ExecStartPre=/opt/jarvis/litellm/venv/bin/python /opt/jarvis/litellm/render_config.py
+ExecStart=/opt/jarvis/litellm/venv/bin/litellm --config /opt/jarvis/litellm/config.yaml --host 127.0.0.1 --port 4000
+Restart=always
+RestartSec=5
+MemoryMax=2G
+
+[Install]
+WantedBy=multi-user.target
