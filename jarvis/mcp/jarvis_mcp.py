@@ -100,8 +100,29 @@ def jarvis_worker_exec(name: str, command: str) -> str:
 
 @mcp.tool()
 def jarvis_printer_status() -> str:
-    """Status des Klipper/Moonraker-3D-Druckers (sofern MOONRAKER_URL konfiguriert ist)."""
-    return json.dumps(_call("GET", "/api/printer"), ensure_ascii=False)
+    """Status des 3D-Druckers (OctoPrint auf dem Laptop oder Moonraker)."""
+    return json.dumps(_call("GET", "/api/printer"), ensure_ascii=False)[:8000]
+
+
+@mcp.tool()
+def jarvis_ha_state(entity_id: str = "") -> str:
+    """Home-Assistant-Entitäten lesen (leer = alle, sonst z. B. sensor.temperature)."""
+    q = f"?entity_id={quote(entity_id)}" if entity_id else ""
+    return json.dumps(_call("GET", f"/api/ha/state{q}"), ensure_ascii=False)[:10000]
+
+
+@mcp.tool()
+def jarvis_ha_service(domain: str, service: str, data: str = "{}") -> str:
+    """Home-Assistant-Dienst aufrufen, z. B. domain=light service=turn_on data={"entity_id":"light.kitchen"}."""
+    return json.dumps(_call("POST", "/api/ha/service",
+                            {"domain": domain, "service": service, "data": json.loads(data or "{}")}),
+                      ensure_ascii=False)[:8000]
+
+
+@mcp.tool()
+def jarvis_send_notification(title: str, body: str) -> str:
+    """Push-Benachrichtigung an das Smartphone des Nutzers senden."""
+    return json.dumps(_call("POST", "/api/push/send", {"title": title, "body": body}), ensure_ascii=False)
 
 
 if __name__ == "__main__":

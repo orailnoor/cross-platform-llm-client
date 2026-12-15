@@ -162,17 +162,20 @@ Es werden ausschließlich reguläre Free-Tier-Kontingente genutzt – keine Acco
 
 - **NAS:** Backups auf QNAP (`/share/CACHEDEV1_DATA/Backup_JARVIS/snapshots`) und Synology (`/volume1/Jonas/Backup_JARVIS/snapshots`), Rotation 30 Tage. Zugriff per SSH-Key `jarvis@llm`.
 - **Pixel 8 Pro:** PWA installiert über Chrome nach Installation der lokalen CA. ADB-Zugriff vom Laptop (`adb devices`).
-- **3D-Drucker (Klipper/Moonraker):** Integration ist im Core implementiert (`/api/printer`, Aktionen start/pause/resume/cancel/emergency_stop). **Moonraker war im LAN nicht erreichbar** (Port 7125 nicht offen, Drucker vermutlich aus). Sobald erreichbar: `MOONRAKER_URL=http://<ip>:7125` in `jarvis.env` setzen, Core neu starten.
+- **3D-Drucker (Ender-3 V3 SE):** hängt per USB an OctoPrint auf dem Laptop (`192.168.1.109:5000`, OctoPrint 2.0.3). JARVIS verbindet sich per API-Key (`OCTOPRINT_URL`, `OCTOPRINT_API_KEY` in `jarvis.env`): Status, Temperaturen, Job-Fortschritt sowie start/pause/resume/cancel. Moonraker wird weiterhin unterstützt, falls der Drucker später darauf umgestellt wird.
+- **Home Assistant (192.168.1.40:8123, 2026.11.0):** JARVIS liest Entitäten und ruft Dienste auf (`/api/ha/state`, `/api/ha/service`, MCP-Tools `jarvis_ha_state`, `jarvis_ha_service`). Zugang über einen Long-Lived-Token (`HA_URL`, `HA_TOKEN` in `jarvis.env`), aus dem HA-Datenträger der VM abgeleitet. Die OctoPrint-Integration in HA ist vorbereitet; OctoPrint verlangt eine App-Key-Freigabe per Klick in seiner Web-UI.
 
 ## 9. Webinterface (PWA)
 
 - Quelle: `jarvis/web` (React 18 + TypeScript + Vite 6 + Tailwind 4).
 - Build: `npm run build` → `jarvis/web/dist`, serviert vom Core unter `/`.
+- Chat mit **dynamischen UI-Blöcken**: Der Agent kann ```ui```-JSON senden (card, stats, progress, table, list, chart, actions), die als wiederverwendbare shadcn-Stil-Komponenten gerendert werden (`web/src/ui/registry.tsx`, Parser `web/src/ui/parse.ts`). Actions-Buttons starten Folgeanfragen.
+- **Spracheingabe/-ausgabe** im Chat (🎤 Web Speech API, 🔊 Vorlesen).
 - Seiten: Chat (Streaming), Dashboard (Agent/Modell/CPU/RAM/Kontingente/Ereignisse), Memory (Suche/CRUD), Tasks (Queue/Zeitpläne/Historie), Geräte (Worker/NAS/Pixel/Drucker), Skills (Liste/Anlegen mit Testzyklus).
 - PWA: `manifest.webmanifest`, Service Worker (`sw.js`), Icons 192/512, installiert auf dem Pixel.
 - HTTPS: nginx mit eigener CA (`/etc/jarvis/tls/`), CA auf dem Pixel als Nutzerzertifikat installiert.
 - API-Endpunkte (alle unter `/api`, Auth per Cookie/Bearer):
-  `health, me, login, logout, status, usage, chat, sessions, sessions/{id}, memory, tasks, tasks/{id}/run|toggle, skills, workers, workers/{name}/wake|exec, devices, printer, printer/{action}, events`
+  `health, me, login, logout, status, usage, chat, sessions, sessions/{id}, memory, tasks, tasks/{id}/run|toggle, skills, workers, workers/{name}/wake|exec, devices, printer, printer/{action}, ha/state, ha/service, push/key|subscribe|test|send, events`
 
 ## 10. Benachrichtigungen & Hermes-Webinterface
 - **Push-Benachrichtigungen:** Web Push mit VAPID (`/opt/jarvis/secrets/vapid_private.pem`, Public Key in `jarvis.env`). Der Agent hat das Tool `send_notification(title, body)`; die PWA abonniert über den 🔔-Button im Chat. Der Service Worker zeigt die Benachrichtigung auch im Hintergrund. Abos liegen in `push_subscriptions` (SQLite); abgelaufene Abos werden automatisch entfernt.
@@ -293,6 +296,10 @@ su - jarvis -c 'export PATH=$HOME/.local/bin:$PATH; hermes update'
 | Hermes-Webinterface | ✅ `https://192.168.1.93:8443` (Gateway als systemd-User-Dienst mit Linger) |
 | T3-Chats importiert | ✅ 182 Threads / 3116 Nachrichten als Memory + Workspace-Korpus |
 | T3-MCP-Anbindung | ✅ JARVIS-MCP-Server in T3 registriert |
+| Home Assistant | ✅ API-Zugang (Token), MCP-Tools; Drucker-Integration wartet auf App-Key-Klick |
+| 3D-Drucker in JARVIS | ✅ OctoPrint API (Status/Temperaturen/Steuerung) |
+| Dynamische UI-Blöcke | ✅ 7 wiederverwendbare Komponententypen im Chat |
+| Sprachsteuerung im Chat | ✅ Mikrofon + Vorlesen (Web Speech API) |
 | LXC-Autostart | ✅ `onboot: 1` |
 | Dokumentation | ✅ |
 

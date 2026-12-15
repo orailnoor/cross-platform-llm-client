@@ -54,6 +54,10 @@ WEB_PASSWORD = os.environ.get("JARVIS_WEB_PASSWORD", "")
 BACKUP_SCRIPT = os.environ.get("JARVIS_BACKUP_SCRIPT", "/opt/jarvis/scripts/backup.sh")
 HERMES_YOLO = os.environ.get("JARVIS_HERMES_YOLO", "0") == "1"
 MOONRAKER_URL = os.environ.get("MOONRAKER_URL", "").rstrip("/")
+OCTOPRINT_URL = os.environ.get("OCTOPRINT_URL", "").rstrip("/")
+OCTOPRINT_API_KEY = os.environ.get("OCTOPRINT_API_KEY", "")
+HA_URL = os.environ.get("HA_URL", "").rstrip("/")
+HA_TOKEN = os.environ.get("HA_TOKEN", "")
 VAPID_PRIVATE_KEY = os.environ.get("VAPID_PRIVATE_KEY", "/opt/jarvis/secrets/vapid_private.pem")
 VAPID_PUBLIC_KEY = os.environ.get("VAPID_PUBLIC_KEY", "")
 VAPID_SUBJECT = os.environ.get("VAPID_SUBJECT", "mailto:jarvis@local")
@@ -79,10 +83,24 @@ AUTH_TOKEN = hashlib.sha256(f"jarvis::{WEB_PASSWORD}".encode()).hexdigest() if W
 
 SYSTEM_PROMPT = """Du bist JARVIS, der persönliche autonome KI-Assistent von Jonas.
 Du läufst auf seinem Proxmox-AI-Server (LXC „llm") und sprichst Deutsch, außer der Nutzer wechselt die Sprache.
-Du hast Zugriff auf: Memory, Aufgaben/Scheduler, Skills, Worker-Rechner, NAS, Smartphone und 3D-Drucker-Integration.
+Du hast Zugriff auf: Memory, Aufgaben/Scheduler, Skills, Worker-Rechner, NAS, Smartphone, Home Assistant und 3D-Drucker-Integration.
 Antworte präzise, praktisch und ehrlich. Wenn etwas nicht umgesetzt ist oder nicht erreichbar ist, sag es klar.
 Erfinde keine Fakten über die Infrastruktur. Aktuelles Datum: {date}.
 {memory}"""
+
+UI_HINT = """
+Du kannst strukturierte UI-Blöcke rendern lassen: einen ```ui-Block mit JSON (ein Objekt oder eine Liste).
+Verfügbare Typen (alle Felder optional außer type):
+- {"type":"card","title":"...","badge":"...","tone":"info|success|warn|error","body":"...","items":[{"label":"...","value":"..."}]}
+- {"type":"stats","items":[{"label":"...","value":"...","hint":"..."}]}
+- {"type":"progress","title":"...","items":[{"label":"...","value":62,"detail":"62%"}]}
+- {"type":"table","title":"...","columns":["A","B"],"rows":[["1","2"]]}
+- {"type":"list","title":"...","items":[{"title":"...","subtitle":"...","status":"...","tone":"success"}]}
+- {"type":"chart","title":"...","data":[{"label":"Mo","value":3}]}
+- {"type":"actions","items":[{"label":"Details anzeigen","prompt":"Zeige mir ..."}]}
+Nutze UI-Blöcke, wenn sie die Antwort übersichtlicher machen (Status, Messwerte, Listen, Vergleiche) – nicht bei jeder Antwort.
+Normaler Text außerhalb der Blöcke erscheint wie gewohnt; Actions-Buttons senden den prompt als neue Nachricht.
+"""
 
 
 # ── Datenbank ──────────────────────────────────────────────────────────────
@@ -278,6 +296,45 @@ def litellm_headers() -> dict[str, str]:
     return {"Authorization": f"Bearer {LITELLM_KEY}"} if LITELLM_KEY else {}
 
 
+# ── Home Assistant / OctoPrint (synchron, laufen im FastAPI-Threadpool) ───
+def ha_api(method: str, path: str, body: dict | None = None) -> dict[str, Any]:
+    if not HA_URL or not HA_TOKEN:
+        return {"ok": False, "error": "HA_URL/HA_TOKEN nicht konfiguriert"}
+    try:
+        with httpx.Client(timeout=15) as c:
+            r = c.request(method, f"{HA_URL}{path}", headers={"Authorization": f"Bearer {HA_TOKEN}"}, json=body)
+        return {"ok": r.status_code < 400, "status": r.status_code, "body": r.text[:4000]}
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "error": str(e)[:300]}
+
+
+def octoprint_api(method: str, path: str, body: dict | None = None) -> dict[str, Any]:
+    if not OCTOPRINT_URL or not OCTOPRINT_API_KEY:
+        return {"ok": False, "error": "OCTOPRINT_URL/OCTOPRINT_API_KEY nicht konfiguriert"}
+    try:
+        with httpx.Client(timeout=15) as c:
+            r = c.request(method, f"{OCTOPRINT_URL}{path}",
+                          headers={"X-Api-Key": OCTOPRINT_API_KEY}, json=body)
+        return {"ok": r.status_code < 400, "status": r.status_code, "body": r.text[:4000]}
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "error": str(e)[:300]}
+
+
+def get_printer_status() -> dict[str, Any]:
+    if OCTOPRINT_URL:
+        p = octoprint_api("GET", "/api/printer")
+        j = octoprint_api("GET", "/api/job")
+        return {"backend": "octoprint", "printer": p, "job": j}
+    if MOONRAKER_URL:
+        try:
+            with httpx.Client(timeout=10) as c:
+                r = c.get(f"{MOONRAKER_URL}/printer/objects/query?print_stats&heater_bed&extruder")
+            return {"backend": "moonraker", "status": r.status_code, "body": r.json()}
+        except Exception as e:  # noqa: BLE001
+            return {"backend": "moonraker", "error": str(e)[:300]}
+    return {"backend": None, "error": "kein Drucker konfiguriert"}
+
+
 # ── Memory ────────────────────────────────────────────────────────────────
 def memory_context(query: str = "", limit: int = 8) -> str:
     with db() as conn:
@@ -461,11 +518,9 @@ async def check_devices() -> dict[str, Any]:
             "online": await asyncio.to_thread(tcp_check, n["host"], n.get("port", 22))}
            for n in NAS_DEVICES]
     phone = {"name": "Pixel 8 Pro", "host": ADB_HOST, "online": await asyncio.to_thread(tcp_check, ADB_HOST, ADB_PORT)}
-    printer: dict[str, Any] = {"name": "3D-Drucker", "url": MOONRAKER_URL, "online": False}
-    if MOONRAKER_URL:
-        r = await http_get_json(f"{MOONRAKER_URL}/printer/info")
-        printer["online"] = bool(r and r.get("status") == 200)
-        printer["info"] = (r or {}).get("body", "")[:500]
+    ps = await asyncio.to_thread(get_printer_status)
+    online = bool(ps.get("printer", {}).get("ok")) if ps.get("backend") == "octoprint" else bool(ps.get("body"))
+    printer: dict[str, Any] = {"name": "3D-Drucker", "backend": ps.get("backend"), "online": online}
     data = {"nas": nas, "phone": phone, "printer": printer}
     set_setting("last_device_check", json.dumps(data))
     return data
@@ -638,6 +693,17 @@ TOOL_SCHEMA = [
         "name": "send_notification", "description": "Schickt eine Push-Benachrichtigung an das Smartphone des Nutzers",
         "parameters": {"type": "object", "properties": {
             "title": {"type": "string"}, "body": {"type": "string"}}, "required": ["title", "body"]}}},
+    {"type": "function", "function": {
+        "name": "ha_state", "description": "Home-Assistant-Entitäten abfragen (ohne entity_id: alle, sonst genau diese Entität)",
+        "parameters": {"type": "object", "properties": {"entity_id": {"type": "string"}}}}},
+    {"type": "function", "function": {
+        "name": "ha_service", "description": "Home-Assistant-Dienst aufrufen, z. B. light.turn_on mit data {entity_id: ...}",
+        "parameters": {"type": "object", "properties": {
+            "domain": {"type": "string"}, "service": {"type": "string"},
+            "data": {"type": "object"}}, "required": ["domain", "service"]}}},
+    {"type": "function", "function": {
+        "name": "printer_status", "description": "Status des 3D-Druckers (OctoPrint/Moonraker) abfragen",
+        "parameters": {"type": "object", "properties": {}}}},
 ]
 
 
@@ -691,6 +757,14 @@ def execute_tool(name: str, args: dict) -> str:
         return json.dumps(asyncio.run(check_devices()), ensure_ascii=False)
     if name == "send_notification":
         return json.dumps(send_push(str(args.get("title", "JARVIS")), str(args.get("body", ""))), ensure_ascii=False)
+    if name == "ha_state":
+        eid = str(args.get("entity_id") or "")
+        return json.dumps(ha_api("GET", f"/api/states/{eid}" if eid else "/api/states"), ensure_ascii=False)[:8000]
+    if name == "ha_service":
+        return json.dumps(ha_api("POST", f"/api/services/{args.get('domain')}/{args.get('service')}",
+                                 args.get("data") or {}), ensure_ascii=False)[:4000]
+    if name == "printer_status":
+        return json.dumps(get_printer_status(), ensure_ascii=False)[:4000]
     return f"Unbekanntes Tool: {name}"
 
 
@@ -828,7 +902,7 @@ async def chat(data: ChatIn):
             (sid,)).fetchall()][::-1]
     model = data.model or pick_model(msg)
     system = SYSTEM_PROMPT.format(date=datetime.now().strftime("%d.%m.%Y"),
-                                  memory=memory_context(msg))
+                                  memory=memory_context(msg)) + UI_HINT
     payload = {"model": model, "stream": True, "stream_options": {"include_usage": True},
                "max_tokens": 1024,
                "messages": [{"role": "system", "content": system}, *history]}
@@ -1094,28 +1168,53 @@ async def devices():
 
 
 @app.get("/api/printer", dependencies=[Depends(require_auth)])
-async def printer_status():
-    if not MOONRAKER_URL:
-        return {"configured": False, "note": "MOONRAKER_URL in /opt/jarvis/secrets/jarvis.env setzen"}
-    r = await http_get_json(f"{MOONRAKER_URL}/printer/objects/query?print_stats&heater_bed&extruder")
-    return {"configured": True, "url": MOONRAKER_URL, "response": r}
+def printer_status():
+    return get_printer_status()
 
 
 @app.post("/api/printer/{action}", dependencies=[Depends(require_auth)])
-async def printer_action(action: str):
+def printer_action(action: str, filename: str = ""):
     if action not in ("start", "pause", "resume", "cancel", "emergency_stop"):
         raise HTTPException(400, "unbekannte Aktion")
-    if not MOONRAKER_URL:
-        raise HTTPException(400, "MOONRAKER_URL nicht konfiguriert")
-    endpoint = {"start": "printer/print/start", "pause": "printer/print/pause",
-                "resume": "printer/print/resume", "cancel": "printer/print/cancel",
-                "emergency_stop": "printer/emergency_stop"}[action]
-    try:
-        async with httpx.AsyncClient(timeout=10) as c:
-            r = await c.post(f"{MOONRAKER_URL}/{endpoint}")
-        return {"ok": r.status_code < 400, "status": r.status_code, "body": r.text[:500]}
-    except Exception as e:  # noqa: BLE001
-        raise HTTPException(502, str(e)) from e
+    if OCTOPRINT_URL:
+        if action == "start":
+            if filename:
+                sel = octoprint_api("POST", f"/api/files/local/{filename}",
+                                    {"command": "select", "print": True})
+                return sel
+            return octoprint_api("POST", "/api/job", {"command": "start"})
+        if action in ("pause", "resume"):
+            return octoprint_api("POST", "/api/job", {"command": "pause", "action": action})
+        if action == "cancel":
+            return octoprint_api("POST", "/api/job", {"command": "cancel"})
+        return octoprint_api("POST", "/api/printer/command", {"command": "M112"})
+    if MOONRAKER_URL:
+        endpoint = {"start": "printer/print/start", "pause": "printer/print/pause",
+                    "resume": "printer/print/resume", "cancel": "printer/print/cancel",
+                    "emergency_stop": "printer/emergency_stop"}[action]
+        try:
+            with httpx.Client(timeout=10) as c:
+                r = c.post(f"{MOONRAKER_URL}/{endpoint}")
+            return {"ok": r.status_code < 400, "status": r.status_code, "body": r.text[:500]}
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(502, str(e)) from e
+    raise HTTPException(400, "kein Drucker konfiguriert")
+
+
+# ── Home Assistant ─────────────────────────────────────────────────────
+@app.get("/api/ha/state", dependencies=[Depends(require_auth)])
+def ha_state(entity_id: str = ""):
+    if entity_id:
+        return ha_api("GET", f"/api/states/{entity_id}")
+    return ha_api("GET", "/api/states")
+
+
+@app.post("/api/ha/service", dependencies=[Depends(require_auth)])
+def ha_service(data: dict[str, Any]):
+    domain, service = data.get("domain"), data.get("service")
+    if not domain or not service:
+        raise HTTPException(400, "domain und service erforderlich")
+    return ha_api("POST", f"/api/services/{domain}/{service}", data.get("data") or {})
 
 
 # ── Events ─────────────────────────────────────────────────────────────
@@ -1145,6 +1244,15 @@ async def push_subscribe(data: PushIn):
 @app.post("/api/push/test", dependencies=[Depends(require_auth)])
 async def push_test():
     return await asyncio.to_thread(send_push, "JARVIS", "Testbenachrichtigung – Push funktioniert.", "/")
+
+
+@app.post("/api/push/send", dependencies=[Depends(require_auth)])
+async def push_send(data: dict[str, Any]):
+    title = str(data.get("title") or "JARVIS")
+    body = str(data.get("body") or "")
+    if not body:
+        raise HTTPException(400, "body fehlt")
+    return await asyncio.to_thread(send_push, title, body, str(data.get("url") or "/"))
 
 
 # ── Statisches Webinterface (PWA) ─────────────────────────────────────
