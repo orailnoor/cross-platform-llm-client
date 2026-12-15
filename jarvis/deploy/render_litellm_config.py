@@ -28,6 +28,16 @@ if env("OPENROUTER_API_KEY"):
     base["openrouter-auto"] = (f"openrouter/{env('OPENROUTER_MODEL', 'google/gemini-2.5-flash')}", None, "OPENROUTER_API_KEY", {})
 if env("NVIDIA_API_KEY"):
     base["nvidia-nim"] = (f"nvidia_nim/{env('NVIDIA_MODEL', 'meta/llama-3.3-70b-instruct')}", None, "NVIDIA_API_KEY", {})
+if env("GROQ_API_KEY"):
+    base["groq-fast"] = (f"groq/{env('GROQ_MODEL', 'llama-3.3-70b-versatile')}", None, "GROQ_API_KEY", {})
+if env("MISTRAL_API_KEY"):
+    base["mistral"] = (f"mistral/{env('MISTRAL_MODEL', 'mistral-small-latest')}", None, "MISTRAL_API_KEY", {})
+if env("HUGGINGFACE_API_KEY"):
+    base["hf"] = (f"huggingface/{env('HUGGINGFACE_MODEL', 'meta-llama/Llama-3.3-70B-Instruct')}", None, "HUGGINGFACE_API_KEY", {})
+if env("TOGETHER_API_KEY"):
+    base["together"] = (f"together_ai/{env('TOGETHER_MODEL', 'meta-llama/Llama-3.3-70B-Instruct-Turbo')}", None, "TOGETHER_API_KEY", {})
+if env("CEREBRAS_API_KEY"):
+    base["cerebras"] = (f"cerebras/{env('CEREBRAS_MODEL', 'llama-3.3-70b')}", None, "CEREBRAS_API_KEY", {})
 
 
 def first(*names: str) -> str:
@@ -40,9 +50,9 @@ def first(*names: str) -> str:
 # Alias -> zugrundeliegendes Modell (wird als eigener Eintrag dupliziert)
 aliases = {
     "jarvis-local": "local-flint",
-    "jarvis-fast": first("gemini-flash", "openrouter-auto", "nvidia-nim"),
-    "jarvis-main": first("gemini-pro", "gemini-flash", "openrouter-auto", "nvidia-nim"),
-    "jarvis-smart": first("gemini-pro", "openrouter-auto", "gemini-flash", "nvidia-nim"),
+    "jarvis-fast": first("gemini-flash", "groq-fast", "openrouter-auto", "nvidia-nim"),
+    "jarvis-main": first("gemini-pro", "gemini-flash", "openrouter-auto", "nvidia-nim", "groq-fast"),
+    "jarvis-smart": first("gemini-pro", "openrouter-auto", "nvidia-nim", "gemini-flash"),
 }
 
 fallbacks = []

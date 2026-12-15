@@ -35,13 +35,26 @@ JARVIS besteht aus vier Schichten:
 
 | Gerät | Adresse | Zugang |
 |---|---|---|
-| Proxmox-Host (i5-Mini-PC) | 192.168.1.150 | `ssh pve` (root, Key) |
+| Proxmox-Host (i5-Mini-PC) | 192.168.1.150 | `ssh pve` (root, Key) – **auch vom JARVIS-LXC aus** |
 | AI-LXC „llm" (JARVIS) | 192.168.1.93 | `ssh pve` → `pct exec 102` |
 | Worker Ryzen-PC | 192.168.1.59 | `ssh jonaspc` (derzeit aus) |
 | Worker Laptop „omarchy" | 192.168.1.109 | `ssh omarchy` |
 | QNAP NAS | 192.168.1.60 | `ssh qnap` (admin) |
 | Synology NAS | 192.168.1.9 | `ssh synology` (jonas) |
-| Pixel 8 Pro | ADB 192.168.1.180:5555 | `adb` vom Laptop |
+| Pixel 8 Pro | ADB 192.168.1.180:5555 | `adb` vom Laptop; vom LXC: ADB verbunden, aber noch **unauthorized** (Telefon-Dialog bestätigen) |
+
+### Zugriffsmatrix des JARVIS-Agenten
+
+| Ziel | Zugriff | Stand |
+|---|---|---|
+| Proxmox-Host (root) | SSH-Key `jarvis@llm` | ✅ eingerichtet, getestet |
+| LXC 102 (eigener Host) | lokal | ✅ |
+| Laptop omarchy | SSH-Key | ✅ getestet |
+| QNAP NAS | SSH-Key (admin) | ✅ getestet |
+| Synology NAS | SSH-Key (jonas) | ✅ getestet |
+| Ryzen-PC | SSH-Key geplant | ⏳ Rechner aus; Key wird bei Inbetriebnahme hinterlegt |
+| Pixel 8 Pro | ADB (vom LXC) | ⏳ Berechtigungsdialog am Telefon bestätigen |
+| Alle Proxmox-Gäste | über root-SSH auf dem Host (`pct`/`qm`) | ✅ abgeleitet |
 
 Offene Ports im LXC: `22` (SSH), `443`/`80` (JARVIS-Web, nur LAN), `8081` (llama-server), `8090` (Flint-Router), `8088` (Flint-Chat), `50052–50055` (PrivateLM/RPC), `4000` und `7000` nur lokal (UFW).
 
@@ -70,6 +83,13 @@ Die Anwendung im Projektordner (`free_localai`, Flutter/Dart, Marke PrivateLM/Fl
 
 **Integration:** LiteLLM spricht `http://127.0.0.1:8090/v1` als lokalen Anbieter an (`local-flint`, `jarvis-local`). Es wurden keine Änderungen an der bestehenden Anwendung vorgenommen. Ollama und LM Studio sind nicht installiert und werden nicht verwendet.
 
+### Qwen-4-35B-A3B (geplant, derzeit nicht gehostet)
+
+- Auf dem Laptop liegt das gemergte Modell als HF-Safetensors: `~/qwen4-merge/merged` (106 GB, 33 Shards) – **kein GGUF**.
+- Der Projekt-Pipeline-Skript `tool/qwen4_pipeline.sh` konvertiert nach GGUF und quantisiert (Q4_K_M + IQ2_XXS). Dafür ist der **Ryzen-PC (64 GB RAM)** vorgesehen – der ist derzeit ausgeschaltet.
+- Im LXC ist kein Platz/RAM für ein 35B-Modell (12 GB, davon ~8 GB durch das 27B-Modell belegt); der Laptop (16 GB) reicht für die Konvertierung nicht.
+- Sobald der Ryzen-PC läuft: Pipeline per SSH starten, GGUF nach dem Build als zweiten `llama-server` (eigener Port) hosten und als `qwen4-local` in LiteLLM eintragen. Der JARVIS-Agent kann dann über Hermes/`worker_exec` selbst an dem Framework weiterarbeiten (Schreibzugriff auf das Projekt über SSH zum Laptop).
+
 ## 4. LiteLLM (Routing, Fallbacks, Verbrauch)
 
 - Konfiguration wird bei jedem Start aus den Secrets erzeugt: `/opt/jarvis/litellm/render_config.py` → `config.yaml`.
@@ -84,23 +104,28 @@ Die Anwendung im Projektordner (`free_localai`, Flutter/Dart, Marke PrivateLM/Fl
 - **Failover getestet:** Anfrage an absichtlich kaputtes Modell wurde automatisch auf das Fallback-Backend umgeleitet (`FALLBACK-ERFOLGREICH`).
 - Verbrauch wird im Core pro Anfrage in `usage` (SQLite) protokolliert und im Dashboard angezeigt.
 
-### Cloud-Keys hinzufügen (offener Punkt)
+### Cloud-Keys hinzufügen
 
-Keys über die T3-Code-Secret-Funktion oder direkt in `/opt/jarvis/secrets/providers.env` (600):
+**Empfohlener Weg:** `jarvis/.secrets/providers.local.env` ausfüllen (Felder für Gemini, OpenRouter, NVIDIA, Groq, Mistral, Hugging Face, Together, Cerebras), dann:
 
 ```bash
+bash jarvis/scripts/apply-providers.sh
+```
+
+Das Skript merged die Keys in `/opt/jarvis/secrets/providers.env` (600), startet LiteLLM neu und gibt keine Key-Werte aus. Alternativ Keys direkt per Secret-Funktion von T3 Code oder auf dem Server eintragen:
+
+```bash
+# /opt/jarvis/secrets/providers.env
 GEMINI_API_KEY=...
 OPENROUTER_API_KEY=...
 NVIDIA_API_KEY=...
-# optional Modellnamen anpassen:
-GEMINI_FAST_MODEL=gemini-2.5-flash
-GEMINI_PRO_MODEL=gemini-2.5-pro
-OPENROUTER_MODEL=google/gemini-2.5-flash
-NVIDIA_MODEL=meta/llama-3.3-70b-instruct
+GROQ_API_KEY=...
+# optional Modellnamen anpassen (siehe providers.env.example)
 ```
 
 Danach `systemctl restart jarvis-litellm`. Verfügbare Modellnamen mit
 `curl -s http://127.0.0.1:4000/v1/models -H "Authorization: Bearer $KEY"` prüfen.
+Es werden ausschließlich reguläre Free-Tier-Kontingente genutzt – keine Account-Rotation.
 
 ## 5. Hermes Agent
 
@@ -238,7 +263,8 @@ su - jarvis -c 'export PATH=$HOME/.local/bin:$PATH; hermes update'
 | Memory + Scheduler + Task-Queue | ✅ |
 | Skills + kontrollierter Selbstverbesserungszyklus | ✅ |
 | MCP-Toolserver | ✅ (10 Tools) |
-| Worker-Verwaltung/WoL | ✅ vorbereitet; Ryzen-PC aus, MAC fehlt; Laptop per SSH erreichbar |
+| Worker-Verwaltung/WoL | ✅ vorbereitet; Ryzen-PC aus, MAC fehlt; Laptop per SSH erreichbar; **Proxmox-Host-Zugriff eingerichtet** |
+| Qwen-4-Hosting | ⏳ blockiert: nur 106 GB Safetensors vorhanden, Ryzen-PC (64 GB) aus, kein GGUF |
 | NAS-Backup + Restore | ✅ getestet |
 | Pixel/PWA | ✅ installiert (CA bestätigt, App installiert) |
 | 3D-Drucker | ⚠️ Implementiert, Moonraker nicht erreichbar (IP unbekannt) |
