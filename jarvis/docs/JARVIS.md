@@ -184,6 +184,7 @@ Es werden ausschließlich reguläre Free-Tier-Kontingente genutzt – keine Acco
 - **Chat-Import:** `jarvis/scripts/import_t3_chats.py` liest `~/.t3/userdata/statev2.sqlite` (Projection-Tabellen, read-only) und exportiert alle Threads als Markdown nach `/opt/jarvis/workspace/t3-chats/` (182 Threads, 3116 Nachrichten) sowie kompakte Memory-Einträge (Titel, Projekt, erste Anfrage, letzte Antwort) in die JARVIS-Memory-Datenbank.
 - **Wichtig:** Das ist Gedächtnis/Retrieval (RAG), kein Modelltraining – die Gewichte des Modells ändern sich dadurch nicht.
 - **Secret-Bereinigung:** Der Import wird nach dem Einspielen von Keys/Passwörtern bereinigt (`sk-***`, `***`).
+- **Täglicher Sync:** Task „T3-Chat-Sync" (`bash /opt/jarvis/scripts/sync_t3_chats.sh`, Cron `30 4 * * *`) holt neue Chats vom Laptop, ergänzt Memory-Einträge und aktualisiert den Korpus. Manuell: Tasks-Seite → Ausführen.
 - **MCP-Anbindung:** Der JARVIS-MCP-Server (10 Tools) ist in T3 Code registriert (`ssh pve → LXC → jarvis_mcp.py`), sodass T3-Agenten JARVIS-Tools nutzen können. Umgekehrt erreicht Hermes T3-Daten über SSH zum Laptop.
 - **Autostart:** CT 102 hat jetzt `onboot: 1` und übersteht Host-Neustarts automatisch.
 
