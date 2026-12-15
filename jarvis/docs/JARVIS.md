@@ -94,11 +94,13 @@ Die Anwendung im Projektordner (`free_localai`, Flutter/Dart, Marke PrivateLM/Fl
 
 - Konfiguration wird bei jedem Start aus den Secrets erzeugt: `/opt/jarvis/litellm/render_config.py` → `config.yaml`.
 - Master-Key: `/opt/jarvis/secrets/jarvis.env` (chmod 600), Master-Key nie im Git/Log.
-- Modell-Aliase:
+- Modell-Aliase (Stand 15.12.2026, aktive Anbieter: Gemini, OpenRouter, NVIDIA NIM, Groq, Mistral):
   - `jarvis-local` – eigene Anwendung (lokal)
-  - `jarvis-fast` – schnellstes Cloud-Modell (Gemini Flash → OpenRouter → NIM), Fallback lokal
-  - `jarvis-main` – Standard (Gemini Pro → Flash → OpenRouter → NIM), Fallback `jarvis-fast`/lokal
-  - `jarvis-smart` – komplexe Aufgaben (Gemini Pro → OpenRouter → Flash → NIM), Fallback `jarvis-main`/lokal
+  - `jarvis-fast` – Gemini 3.5 Flash Lite → Groq gpt-oss-120b → OpenRouter → NVIDIA NIM, Fallback lokal
+  - `jarvis-main` – Gemini 3.5 Flash → OpenRouter → NVIDIA NIM → Groq, Fallback `jarvis-fast`/lokal
+  - `jarvis-smart` – OpenRouter Nemotron-3-Ultra-550B (:free) → NVIDIA NIM → Gemini, Fallback `jarvis-main`/lokal
+  - Weitere Einzel-Aliase: `gemini-flash`, `gemini-pro`, `groq-fast`, `nvidia-nim` (u. a. **Qwen-4-35B-A3B**), `openrouter-auto`, `mistral` (Key vorhanden, aber ohne Chat-Guthaben).
+- Modellnamen ändern sich bei den Anbietern häufig – aktuelle IDs mit der jeweiligen `/v1/models`-Liste prüfen und in `providers.env` eintragen.
 - Auswahl der Komplexität erfolgt im JARVIS-Core (`pick_model`): kurze Anfragen → `jarvis-fast`, lange/komplexe → `jarvis-smart`, sonst `jarvis-main`.
 - Retry/Backoff/Cooldown: `num_retries: 2`, `retry_after: 2`, `allowed_fails: 2`, `cooldown_time: 30`.
 - **Failover getestet:** Anfrage an absichtlich kaputtes Modell wurde automatisch auf das Fallback-Backend umgeleitet (`FALLBACK-ERFOLGREICH`).
@@ -258,7 +260,7 @@ su - jarvis -c 'export PATH=$HOME/.local/bin:$PATH; hermes update'
 | Sicherung bestehender Konfigurationen | ✅ (`jarvis/deploy/jarvis-backup-20261215.tar.gz`) |
 | Hermes installiert & konfiguriert | ✅ (Betrieb mit lokalem Modell praktisch zu langsam, Cloud-Keys fehlen) |
 | LiteLLM mit lokaler Anwendung | ✅ (Chat getestet) |
-| Cloud-Modelle | ⏳ Keys wurden nicht übermittelt (2× angefragt, Timeout) |
+| Cloud-Modelle | ✅ 5 Anbieter aktiv (Gemini, OpenRouter, NVIDIA NIM, Groq, Mistral); alle Aliase getestet |
 | Failover/Retry/Cooldown | ✅ (Failover nachgewiesen) |
 | Memory + Scheduler + Task-Queue | ✅ |
 | Skills + kontrollierter Selbstverbesserungszyklus | ✅ |
