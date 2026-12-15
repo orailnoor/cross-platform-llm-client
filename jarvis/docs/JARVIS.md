@@ -41,7 +41,7 @@ JARVIS besteht aus vier Schichten:
 | Worker Laptop „omarchy" | 192.168.1.109 | `ssh omarchy` |
 | QNAP NAS | 192.168.1.60 | `ssh qnap` (admin) |
 | Synology NAS | 192.168.1.9 | `ssh synology` (jonas) |
-| Pixel 8 Pro | ADB 192.168.1.180:5555 | `adb` vom Laptop; vom LXC: ADB verbunden, aber noch **unauthorized** (Telefon-Dialog bestätigen) |
+| Pixel 8 Pro | ADB 192.168.1.180:5555 | `adb` vom Laptop **und vom JARVIS-LXC** (autorisiert) |
 
 ### Zugriffsmatrix des JARVIS-Agenten
 
@@ -53,7 +53,7 @@ JARVIS besteht aus vier Schichten:
 | QNAP NAS | SSH-Key (admin) | ✅ getestet |
 | Synology NAS | SSH-Key (jonas) | ✅ getestet |
 | Ryzen-PC | SSH-Key geplant | ⏳ Rechner aus; Key wird bei Inbetriebnahme hinterlegt |
-| Pixel 8 Pro | ADB (vom LXC) | ⏳ Berechtigungsdialog am Telefon bestätigen |
+| Pixel 8 Pro | ADB (vom LXC) | ✅ autorisiert (ADB-Key des Laptops übernommen), getestet |
 | Alle Proxmox-Gäste | über root-SSH auf dem Host (`pct`/`qm`) | ✅ abgeleitet |
 
 Offene Ports im LXC: `22` (SSH), `443`/`80` (JARVIS-Web, nur LAN), `8081` (llama-server), `8090` (Flint-Router), `8088` (Flint-Chat), `50052–50055` (PrivateLM/RPC), `4000` und `7000` nur lokal (UFW).
