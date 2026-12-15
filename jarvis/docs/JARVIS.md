@@ -56,7 +56,7 @@ JARVIS besteht aus vier Schichten:
 | Pixel 8 Pro | ADB (vom LXC) | ✅ autorisiert (ADB-Key des Laptops übernommen), getestet |
 | Alle Proxmox-Gäste | über root-SSH auf dem Host (`pct`/`qm`) | ✅ abgeleitet |
 
-Offene Ports im LXC: `22` (SSH), `443`/`80` (JARVIS-Web, nur LAN), `8081` (llama-server), `8090` (Flint-Router), `8088` (Flint-Chat), `50052–50055` (PrivateLM/RPC), `4000` und `7000` nur lokal (UFW).
+Offene Ports im LXC: `22` (SSH), `443`/`80` (JARVIS-Web, nur LAN), `8443` (Hermes-Webinterface, nur LAN), `9120` (Hermes-Gateway, nur lokal), `8081` (llama-server), `8090` (Flint-Router), `8088` (Flint-Chat), `50052–50055` (PrivateLM/RPC), `4000` und `7000` nur lokal (UFW).
 
 ## 2. Dienste im LXC 102
 
@@ -69,6 +69,7 @@ Offene Ports im LXC: `22` (SSH), `443`/`80` (JARVIS-Web, nur LAN), `8081` (llama
 | `flint-chat.service` | bestehend | Flint-Chat-Weboberfläche, Port 8088 |
 | **`jarvis-litellm.service`** | neu | LiteLLM-Router, 127.0.0.1:4000 |
 | **`jarvis-core.service`** | neu | JARVIS-API + PWA-Backend, 0.0.0.0:7000 |
+| **`hermes-gateway`** (systemd user unit, jarvis) | neu | Hermes-Gateway + originales Webinterface, 0.0.0.0:9120 (Linger aktiv, überlebt Reboots) |
 | `nginx` | neu konfiguriert | TLS-Terminierung 443 → 7000 |
 
 Logs: `journalctl -u jarvis-core -f`, `journalctl -u jarvis-litellm -f`, `/opt/jarvis/logs/`.
@@ -173,7 +174,13 @@ Es werden ausschließlich reguläre Free-Tier-Kontingente genutzt – keine Acco
 - API-Endpunkte (alle unter `/api`, Auth per Cookie/Bearer):
   `health, me, login, logout, status, usage, chat, sessions, sessions/{id}, memory, tasks, tasks/{id}/run|toggle, skills, workers, workers/{name}/wake|exec, devices, printer, printer/{action}, events`
 
-## 10. Secrets
+## 10. Benachrichtigungen & Hermes-Webinterface
+
+- **Push-Benachrichtigungen:** Web Push mit VAPID (`/opt/jarvis/secrets/vapid_private.pem`, Public Key in `jarvis.env`). Der Agent hat das Tool `send_notification(title, body)`; die PWA abonniert über den 🔔-Button im Chat. Der Service Worker zeigt die Benachrichtigung auch im Hintergrund. Abos liegen in `push_subscriptions` (SQLite); abgelaufene Abos werden automatisch entfernt.
+- **Originales Hermes-Webinterface:** `hermes webapp` (Hermes Desktop Workspace im Browser), Gateway auf `0.0.0.0:9120`, per nginx unter `https://192.168.1.93:8443` erreichbar, Login `jonas` + JARVIS-Web-Passwort. Link „Hermes ↗" im Chat-Header der PWA.
+- **Chat ist immer Agent-Modus:** kein Umschalter mehr; jede Nachricht läuft durch die Tool-Schleife.
+
+## 11. Secrets
 
 | Datei | Inhalt | Rechte |
 |---|---|---|
@@ -186,17 +193,17 @@ Regeln: keine Keys im Git, in Logs, im Webinterface oder in Modell-Prompts. Rota
 `sed -i "s/^JARVIS_WEB_PASSWORD=.*/JARVIS_WEB_PASSWORD=<neu>/" /opt/jarvis/secrets/jarvis.env && systemctl restart jarvis-core`
 geändert werden.
 
-## 11. SSH-Zugriff
+## 12. SSH-Zugriff
 
 - Laptop → Proxmox: `~/.ssh/config` Host `pve` (root, ed25519).
 - LXC → Worker/NAS: eigener Key `/home/jarvis/.ssh/id_ed25519` (`jarvis@llm`), autorisiert auf Laptop, QNAP, Synology.
 - Proxmox-Host wird nur für `pct`-Verwaltung genutzt; keine Änderungen am Host außer dem Pull der Backup-Datei.
 
-## 12. Docker Compose (optional)
+## 13. Docker Compose (optional)
 
 Die LXC-Umgebung nutzt bereits systemd-Dienste; Docker ist nicht installiert. Für eine containerisierte Variante liegt `jarvis/deploy/docker-compose.yml` bereit (LiteLLM + Core). Kein `version:`-Feld. Nativ ist der laufende Betrieb (RAM-schonend, passt zur bestehenden Umgebung).
 
-## 13. Start / Stop / Update
+## 14. Start / Stop / Update
 
 ```bash
 # im LXC (ssh pve → pct exec 102 -- ...)
@@ -217,7 +224,7 @@ su - jarvis -c 'export PATH=$HOME/.local/bin:$PATH; hermes update'
 # Proxmox-Neustart: Dienste sind enabled (jarvis-core, jarvis-litellm, nginx starten automatisch)
 ```
 
-## 14. Backup & Wiederherstellung
+## 15. Backup & Wiederherstellung
 
 - Skript: `/opt/jarvis/scripts/backup.sh`, täglich 03:30 (Scheduler) + manuell.
 - Inhalt: konsistenter SQLite-Dump, Core-Code, Web-Build, Workspace (Git), Skripte, Deploy-Dateien.
@@ -230,7 +237,7 @@ su - jarvis -c 'export PATH=$HOME/.local/bin:$PATH; hermes update'
   # Dienste stoppen, /opt/jarvis/data aus /tmp/restore/data ersetzen, Dienste starten
   ```
 
-## 15. Fehlerbehebung
+## 16. Fehlerbehebung
 
 | Problem | Prüfung / Lösung |
 |---|---|
@@ -243,15 +250,18 @@ su - jarvis -c 'export PATH=$HOME/.local/bin:$PATH; hermes update'
 | Worker nicht erreichbar | `ping`, `ssh -o BatchMode=yes jonas@<ip> hostname`; WoL-MAC in `JARVIS_WORKERS` |
 | Drucker fehlt | `MOONRAKER_URL` in `jarvis.env`, Erreichbarkeit `curl http://<ip>:7125/printer/info` |
 | Backup fehlgeschlagen | `journalctl -u jarvis-core`; SSH-Key auf NAS prüfen; Platz auf NAS |
+| Nach Host-Neustart ist LXC 102 aus | CT 102 hat kein `onboot`: `pct start 102`. Dauerhaft: `pct set 102 --onboot 1` (Host-Konfiguration, bewusst nicht ohne Freigabe geändert) |
+| Keine Push-Benachrichtigung | 🔔-Button in der PWA antippen (Berechtigung), `curl -X POST /api/push/test`; Abos: Tabelle `push_subscriptions` |
+| Hermes-Webinterface nicht erreichbar | `hermes gateway service-status`, `https://192.168.1.93:8443`, Gateway auf 9120 |
 
-## 16. Handy-Zugriff
+## 17. Handy-Zugriff
 
 1. Chrome auf dem Pixel: `https://192.168.1.93`.
 2. Login mit dem Web-Passwort aus `/opt/jarvis/secrets/WEB_PASSWORD.txt` (beim Einrichten wurde es dem Benutzer mitgeteilt; jederzeit änderbar).
 3. Installiert als PWA (App-Symbol „JARVIS"), öffnet im Standalone-Modus.
 4. Fernzugriff: nicht öffentlich freigegeben. Im LAN oder über eine vorhandene VPN-/Proxy-Infrastruktur (Cloudflare Tunnel auf LXC 105 vorhanden, aber bewusst nicht aufgeschaltet).
 
-## 17. Umsetzungsstand
+## 18. Umsetzungsstand
 
 | Punkt | Status |
 |---|---|
@@ -271,9 +281,11 @@ su - jarvis -c 'export PATH=$HOME/.local/bin:$PATH; hermes update'
 | Pixel/PWA | ✅ installiert (CA bestätigt, App installiert) |
 | 3D-Drucker | ⚠️ Implementiert, Moonraker nicht erreichbar (IP unbekannt) |
 | Webinterface | ✅ |
+| Push-Benachrichtigungen | ✅ Web Push (VAPID), Agent-Tool `send_notification`; Abo per 🔔 in der PWA |
+| Hermes-Webinterface | ✅ `https://192.168.1.93:8443` (Gateway als systemd-User-Dienst mit Linger) |
 | Dokumentation | ✅ |
 
-## 18. Lokale Projektstruktur
+## 19. Lokale Projektstruktur
 
 ```
 jarvis/

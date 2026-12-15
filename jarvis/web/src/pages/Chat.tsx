@@ -3,6 +3,16 @@ import { api, streamChat } from "../api";
 
 type Msg = { role: "user" | "assistant"; content: string; reasoning?: string; model?: string };
 
+const HERMES_URL = `https://${window.location.hostname}:8443`;
+
+function urlBase64ToUint8Array(base64String: string): ArrayBuffer {
+  const padding = "=".repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, "+").replace(/_/g, "/");
+  const raw = atob(base64);
+  const bytes = Uint8Array.from([...raw].map((c) => c.charCodeAt(0)));
+  return bytes.buffer as ArrayBuffer;
+}
+
 export default function Chat() {
   const [msgs, setMsgs] = useState<Msg[]>([]);
   const [input, setInput] = useState("");
@@ -11,7 +21,7 @@ export default function Chat() {
   const [sessions, setSessions] = useState<any[]>([]);
   const [showSessions, setShowSessions] = useState(false);
   const [model, setModel] = useState("");
-  const [agent, setAgent] = useState(true);
+  const [pushState, setPushState] = useState<"off" | "on" | "unsupported">("off");
   const [err, setErr] = useState("");
   const bottom = useRef<HTMLDivElement>(null);
 
@@ -19,6 +29,14 @@ export default function Chat() {
 
   useEffect(() => {
     loadSessions();
+    if (!("Notification" in window) || !("serviceWorker" in navigator) || !("PushManager" in window)) {
+      setPushState("unsupported");
+      return;
+    }
+    navigator.serviceWorker.ready
+      .then((reg) => reg.pushManager.getSubscription())
+      .then((sub) => setPushState(sub ? "on" : "off"))
+      .catch(() => undefined);
   }, []);
   useEffect(() => {
     bottom.current?.scrollIntoView({ behavior: "smooth" });
@@ -60,11 +78,29 @@ export default function Chat() {
         } else if (e.type === "done") {
           loadSessions();
         }
-      }, agent);
+      }, true);
     } catch (e) {
       setErr(String(e));
     } finally {
       setBusy(false);
+    }
+  };
+
+  const enablePush = async () => {
+    if (pushState === "unsupported") return;
+    const perm = await Notification.requestPermission();
+    if (perm !== "granted") return;
+    try {
+      const reg = await navigator.serviceWorker.ready;
+      const { key } = await api.get("/api/push/key");
+      if (!key) return;
+      const sub =
+        (await reg.pushManager.getSubscription()) ??
+        (await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlBase64ToUint8Array(key) }));
+      await api.post("/api/push/subscribe", sub.toJSON());
+      setPushState("on");
+    } catch (e) {
+      setErr(String(e));
     }
   };
 
@@ -92,11 +128,20 @@ export default function Chat() {
         </button>
         <span className="ml-auto truncate text-[10px] text-gray-500">{model || "auto-routing"}</span>
         <button
-          onClick={() => setAgent((v) => !v)}
-          className={`rounded-lg border px-2 py-1 text-[10px] ${agent ? "border-cyan-700 text-cyan-300" : "border-[#1f2a37] text-gray-500"}`}
+          onClick={enablePush}
+          title="Push-Benachrichtigungen"
+          className={`rounded-lg border px-2 py-1 text-[10px] ${pushState === "on" ? "border-emerald-700 text-emerald-300" : "border-[#1f2a37] text-gray-400"}`}
         >
-          Agent {agent ? "an" : "aus"}
+          {pushState === "on" ? "🔔 an" : pushState === "unsupported" ? "🔕 n/a" : "🔔 aus"}
         </button>
+        <a
+          href={HERMES_URL}
+          target="_blank"
+          rel="noreferrer"
+          className="rounded-lg border border-[#1f2a37] px-2 py-1 text-[10px] text-violet-300"
+        >
+          Hermes ↗
+        </a>
       </div>
 
       {showSessions && (

@@ -54,6 +54,9 @@ WEB_PASSWORD = os.environ.get("JARVIS_WEB_PASSWORD", "")
 BACKUP_SCRIPT = os.environ.get("JARVIS_BACKUP_SCRIPT", "/opt/jarvis/scripts/backup.sh")
 HERMES_YOLO = os.environ.get("JARVIS_HERMES_YOLO", "0") == "1"
 MOONRAKER_URL = os.environ.get("MOONRAKER_URL", "").rstrip("/")
+VAPID_PRIVATE_KEY = os.environ.get("VAPID_PRIVATE_KEY", "/opt/jarvis/secrets/vapid_private.pem")
+VAPID_PUBLIC_KEY = os.environ.get("VAPID_PUBLIC_KEY", "")
+VAPID_SUBJECT = os.environ.get("VAPID_SUBJECT", "mailto:jarvis@local")
 ADB_HOST = os.environ.get("JARVIS_ADB_HOST", "192.168.1.180")
 ADB_PORT = int(os.environ.get("JARVIS_ADB_PORT", "5555"))
 WORKERS = json.loads(
@@ -134,6 +137,8 @@ CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS usage(
   id INTEGER PRIMARY KEY AUTOINCREMENT, model TEXT, prompt_tokens INTEGER DEFAULT 0,
   completion_tokens INTEGER DEFAULT 0, total_tokens INTEGER DEFAULT 0, created_at TEXT);
+CREATE TABLE IF NOT EXISTS push_subscriptions(
+  endpoint TEXT PRIMARY KEY, p256dh TEXT, auth TEXT, created_at TEXT);
 """
 
 
@@ -184,6 +189,34 @@ def set_setting(key: str, value: str) -> None:
             "INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             (key, value),
         )
+
+
+def send_push(title: str, body: str, url: str = "/") -> dict[str, Any]:
+    """Web-Push an alle registrierten Geräte (PWA)."""
+    if not VAPID_PUBLIC_KEY:
+        return {"ok": False, "error": "VAPID nicht konfiguriert"}
+    try:
+        from pywebpush import WebPushException, webpush
+    except ImportError:
+        return {"ok": False, "error": "pywebpush nicht installiert"}
+    payload = json.dumps({"title": title, "body": body, "url": url})
+    sent = failed = 0
+    with db() as conn:
+        subs = conn.execute("SELECT endpoint, p256dh, auth FROM push_subscriptions").fetchall()
+        for s in subs:
+            sub = {"endpoint": s["endpoint"], "keys": {"p256dh": s["p256dh"], "auth": s["auth"]}}
+            try:
+                webpush(subscription_info=sub, data=payload,
+                        vapid_private_key=VAPID_PRIVATE_KEY,
+                        vapid_claims={"sub": VAPID_SUBJECT})
+                sent += 1
+            except WebPushException as e:  # abgelaufene Abos entfernen
+                failed += 1
+                if getattr(e.response, "status_code", None) in (404, 410):
+                    conn.execute("DELETE FROM push_subscriptions WHERE endpoint=?", (s["endpoint"],))
+            except Exception:  # noqa: BLE001
+                failed += 1
+    return {"ok": sent > 0, "sent": sent, "failed": failed}
 
 
 # ── Hilfsfunktionen ────────────────────────────────────────────────────────
@@ -563,6 +596,11 @@ class ExecIn(BaseModel):
     command: str
 
 
+class PushIn(BaseModel):
+    endpoint: str
+    keys: dict[str, str]
+
+
 class ChatIn(BaseModel):
     message: str
     session_id: Optional[int] = None
@@ -596,6 +634,10 @@ TOOL_SCHEMA = [
     {"type": "function", "function": {
         "name": "device_status", "description": "NAS, Smartphone und 3D-Drucker prüfen",
         "parameters": {"type": "object", "properties": {}}}},
+    {"type": "function", "function": {
+        "name": "send_notification", "description": "Schickt eine Push-Benachrichtigung an das Smartphone des Nutzers",
+        "parameters": {"type": "object", "properties": {
+            "title": {"type": "string"}, "body": {"type": "string"}}, "required": ["title", "body"]}}},
 ]
 
 
@@ -647,6 +689,8 @@ def execute_tool(name: str, args: dict) -> str:
         return f"Aufgabe {tid} angelegt."
     if name == "device_status":
         return json.dumps(asyncio.run(check_devices()), ensure_ascii=False)
+    if name == "send_notification":
+        return json.dumps(send_push(str(args.get("title", "JARVIS")), str(args.get("body", ""))), ensure_ascii=False)
     return f"Unbekanntes Tool: {name}"
 
 
@@ -1080,6 +1124,27 @@ async def events(limit: int = 100):
     with db() as conn:
         rows = conn.execute("SELECT * FROM events ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
     return [dict(r) for r in rows]
+
+
+# ── Push-Benachrichtigungen ─────────────────────────────────────────────
+@app.get("/api/push/key", dependencies=[Depends(require_auth)])
+async def push_key():
+    return {"key": VAPID_PUBLIC_KEY, "enabled": bool(VAPID_PUBLIC_KEY)}
+
+
+@app.post("/api/push/subscribe", dependencies=[Depends(require_auth)])
+async def push_subscribe(data: PushIn):
+    with db() as conn:
+        conn.execute(
+            "INSERT INTO push_subscriptions(endpoint,p256dh,auth,created_at) VALUES(?,?,?,?) "
+            "ON CONFLICT(endpoint) DO UPDATE SET p256dh=excluded.p256dh, auth=excluded.auth",
+            (data.endpoint, data.keys.get("p256dh", ""), data.keys.get("auth", ""), now()))
+    return {"ok": True}
+
+
+@app.post("/api/push/test", dependencies=[Depends(require_auth)])
+async def push_test():
+    return await asyncio.to_thread(send_push, "JARVIS", "Testbenachrichtigung – Push funktioniert.", "/")
 
 
 # ── Statisches Webinterface (PWA) ─────────────────────────────────────
