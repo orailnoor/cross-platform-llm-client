@@ -175,10 +175,17 @@ Es werden ausschließlich reguläre Free-Tier-Kontingente genutzt – keine Acco
   `health, me, login, logout, status, usage, chat, sessions, sessions/{id}, memory, tasks, tasks/{id}/run|toggle, skills, workers, workers/{name}/wake|exec, devices, printer, printer/{action}, events`
 
 ## 10. Benachrichtigungen & Hermes-Webinterface
-
 - **Push-Benachrichtigungen:** Web Push mit VAPID (`/opt/jarvis/secrets/vapid_private.pem`, Public Key in `jarvis.env`). Der Agent hat das Tool `send_notification(title, body)`; die PWA abonniert über den 🔔-Button im Chat. Der Service Worker zeigt die Benachrichtigung auch im Hintergrund. Abos liegen in `push_subscriptions` (SQLite); abgelaufene Abos werden automatisch entfernt.
 - **Originales Hermes-Webinterface:** `hermes webapp` (Hermes Desktop Workspace im Browser), Gateway auf `0.0.0.0:9120`, per nginx unter `https://192.168.1.93:8443` erreichbar, Login `jonas` + JARVIS-Web-Passwort. Link „Hermes ↗" im Chat-Header der PWA.
 - **Chat ist immer Agent-Modus:** kein Umschalter mehr; jede Nachricht läuft durch die Tool-Schleife.
+
+### T3-Code-Integration (Lernen aus Chats + MCP)
+
+- **Chat-Import:** `jarvis/scripts/import_t3_chats.py` liest `~/.t3/userdata/statev2.sqlite` (Projection-Tabellen, read-only) und exportiert alle Threads als Markdown nach `/opt/jarvis/workspace/t3-chats/` (182 Threads, 3116 Nachrichten) sowie kompakte Memory-Einträge (Titel, Projekt, erste Anfrage, letzte Antwort) in die JARVIS-Memory-Datenbank.
+- **Wichtig:** Das ist Gedächtnis/Retrieval (RAG), kein Modelltraining – die Gewichte des Modells ändern sich dadurch nicht.
+- **Secret-Bereinigung:** Der Import wird nach dem Einspielen von Keys/Passwörtern bereinigt (`sk-***`, `***`).
+- **MCP-Anbindung:** Der JARVIS-MCP-Server (10 Tools) ist in T3 Code registriert (`ssh pve → LXC → jarvis_mcp.py`), sodass T3-Agenten JARVIS-Tools nutzen können. Umgekehrt erreicht Hermes T3-Daten über SSH zum Laptop.
+- **Autostart:** CT 102 hat jetzt `onboot: 1` und übersteht Host-Neustarts automatisch.
 
 ## 11. Secrets
 
@@ -283,6 +290,9 @@ su - jarvis -c 'export PATH=$HOME/.local/bin:$PATH; hermes update'
 | Webinterface | ✅ |
 | Push-Benachrichtigungen | ✅ Web Push (VAPID), Agent-Tool `send_notification`; Abo per 🔔 in der PWA |
 | Hermes-Webinterface | ✅ `https://192.168.1.93:8443` (Gateway als systemd-User-Dienst mit Linger) |
+| T3-Chats importiert | ✅ 182 Threads / 3116 Nachrichten als Memory + Workspace-Korpus |
+| T3-MCP-Anbindung | ✅ JARVIS-MCP-Server in T3 registriert |
+| LXC-Autostart | ✅ `onboot: 1` |
 | Dokumentation | ✅ |
 
 ## 19. Lokale Projektstruktur
