@@ -31,6 +31,9 @@
 
 static llama_model* g_model = nullptr;
 static llama_context* g_ctx = nullptr;
+// Logical batch size chosen at load; the generation batch and prompt chunks
+// must never exceed it.
+static int g_n_batch = 512;
 static const llama_vocab* g_vocab = nullptr;
 static llama_sampler* g_sampler = nullptr;
 static std::atomic<bool> g_stop_flag{false};
@@ -565,6 +568,17 @@ static void throwLoadError(JNIEnv* env, const std::string& message) {
     env->ThrowNew(exception, message.c_str());
 }
 
+/// KV-cache element type from the app's setting name. Unknown or empty
+/// names keep the f16 default, so an old app never changes behaviour.
+static ggml_type kvTypeFromName(const std::string& name) {
+    if (name == "q8_0") return GGML_TYPE_Q8_0;
+    if (name == "q4_0") return GGML_TYPE_Q4_0;
+    if (name == "q4_1") return GGML_TYPE_Q4_1;
+    if (name == "q5_0") return GGML_TYPE_Q5_0;
+    if (name == "q5_1") return GGML_TYPE_Q5_1;
+    return GGML_TYPE_F16;
+}
+
 // Helper function to validate UTF-8 strings
 static bool isValidUTF8(const char* str, size_t len) {
     if (!str) return false;
@@ -729,8 +743,9 @@ Java_com_write4me_llama_1flutter_1android_LlamaFlutterAndroidPlugin_nativeDetect
 extern "C" JNIEXPORT void JNICALL
 Java_com_write4me_llama_1flutter_1android_LlamaFlutterAndroidPlugin_nativeLoadModel(
     JNIEnv* env, jobject thiz,
-    jstring path, jlong n_threads, jlong ctx_size, jlong n_gpu_layers,
-    jobject progress_callback) {
+    jstring path, jlong n_threads, jlong n_threads_batch, jlong ctx_size,
+    jlong n_gpu_layers, jlong n_batch, jlong n_ubatch, jlong flash_attn,
+    jstring type_k, jstring type_v, jobject progress_callback) {
     
     if (!path) {
         throwLoadError(env, "GGUF model path is missing");
@@ -831,16 +846,41 @@ Java_com_write4me_llama_1flutter_1android_LlamaFlutterAndroidPlugin_nativeLoadMo
     llama_context_params ctx_params = llama_context_default_params();
     ctx_params.n_ctx = ctx_size;
     ctx_params.n_threads = n_threads;
-    ctx_params.n_threads_batch = n_threads;
-    
-    // Memory optimization: reduce memory usage by limiting batch processing
-    ctx_params.n_batch = 512;  // Process smaller batches to reduce memory spikes
+    ctx_params.n_threads_batch = n_threads_batch > 0 ? n_threads_batch : n_threads;
+
+    // Batch sizes: the app's tuning knobs, with the old 512 defaults when it
+    // sends nothing. A smaller ubatch shrinks the compute buffer; a larger
+    // batch speeds up prompt processing.
+    ctx_params.n_batch = n_batch > 0 ? (uint32_t)n_batch : 512;
+    ctx_params.n_ubatch = n_ubatch > 0 ? (uint32_t)n_ubatch : 512;
+    if (ctx_params.n_ubatch < 32) ctx_params.n_ubatch = 32;
+    if (ctx_params.n_ubatch > ctx_params.n_batch) ctx_params.n_ubatch = ctx_params.n_batch;
+
+    // Flash attention: -1 auto (llama.cpp decides), 0 off, 1 on. It is also
+    // required for a quantized KV cache, so turn it on in that case.
+    ctx_params.flash_attn_type = flash_attn < 0
+        ? LLAMA_FLASH_ATTN_TYPE_AUTO
+        : (flash_attn ? LLAMA_FLASH_ATTN_TYPE_ENABLED
+                      : LLAMA_FLASH_ATTN_TYPE_DISABLED);
+    ctx_params.type_k = kvTypeFromName(jstringToStd(env, type_k));
+    ctx_params.type_v = kvTypeFromName(jstringToStd(env, type_v));
+    if (ctx_params.type_k != GGML_TYPE_F16 || ctx_params.type_v != GGML_TYPE_F16) {
+        ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    }
     // Don't push CPU-resident tensor ops to the GPU in CPU-only mode, nor
     // over Wi-Fi to a worker in cluster mode.
     ctx_params.op_offload = n_gpu_layers != 0 && !has_cluster;
 
+    LOGI("Context: n_ctx=%lld n_batch=%u n_ubatch=%u threads=%lld/%lld "
+         "flash_attn=%d kv=%s/%s gpu_layers=%lld",
+         (long long)ctx_size, ctx_params.n_batch, ctx_params.n_ubatch,
+         (long long)n_threads, (long long)ctx_params.n_threads_batch,
+         (int)ctx_params.flash_attn_type, ggml_type_name(ctx_params.type_k),
+         ggml_type_name(ctx_params.type_v), (long long)n_gpu_layers);
+
     // Create context (using new API)
     g_ctx = llama_init_from_model(g_model, ctx_params);
+    g_n_batch = (int)ctx_params.n_batch;
     if (!g_ctx) {
         llama_model_free(g_model);
         g_model = nullptr;
@@ -979,7 +1019,7 @@ Java_com_write4me_llama_1flutter_1android_LlamaFlutterAndroidPlugin_nativeGenera
         return;
     }
 
-    llama_batch batch = llama_batch_init(512, 0, 1);
+    llama_batch batch = llama_batch_init(g_n_batch, 0, 1);
 
     if (with_image) {
         // Image turn: tokenize text + image into chunks and evaluate them from
@@ -1039,7 +1079,7 @@ Java_com_write4me_llama_1flutter_1android_LlamaFlutterAndroidPlugin_nativeGenera
         llama_pos new_n_past = 0;
         LOGI("Evaluating image prompt: %d positions", (int)n_pos);
         const int32_t eval_res = mtmd_helper_eval_chunks(
-            g_mtmd, g_ctx, chunks, 0, 0, 512, true, &new_n_past);
+            g_mtmd, g_ctx, chunks, 0, 0, g_n_batch, true, &new_n_past);
         mtmd_input_chunks_free(chunks);
         if (eval_res != 0) {
             llama_memory_seq_rm(llama_get_memory(g_ctx), 0, 0, -1);
@@ -1122,7 +1162,7 @@ Java_com_write4me_llama_1flutter_1android_LlamaFlutterAndroidPlugin_nativeGenera
          tokens.size(), n_keep, tokens.size() - n_keep);
 
     // Process prompt in batches to handle long inputs
-    const int max_batch_size = 512;
+    const int max_batch_size = g_n_batch;
     int tokens_processed = (int)n_keep;
 
     while (tokens_processed < (int)tokens.size()) {

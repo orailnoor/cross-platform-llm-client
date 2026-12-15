@@ -92,6 +92,36 @@ void main() {
     });
   });
 
+  group('TpsOptimizer Android native knobs', () {
+    test('flash attention defaults on', () {
+      expect(TpsOptimizerService.flashAttnDefault(), 1);
+    });
+
+    test('KV cache is quantized only for large contexts', () {
+      expect(TpsOptimizerService.kvCacheTypeForContext(2048), 'f16');
+      expect(TpsOptimizerService.kvCacheTypeForContext(4096), 'f16');
+      expect(TpsOptimizerService.kvCacheTypeForContext(8192), 'q8_0');
+      expect(TpsOptimizerService.kvCacheTypeForContext(32768), 'q8_0');
+    });
+
+    test('threads follow the cluster setting, clamped to the device', () {
+      expect(TpsOptimizerService.androidThreads(configured: 0, logicalCores: 8),
+          8);
+      expect(TpsOptimizerService.androidThreads(configured: 5, logicalCores: 8),
+          5);
+      expect(TpsOptimizerService.androidThreads(configured: 12, logicalCores: 8),
+          8);
+      expect(TpsOptimizerService.androidThreads(configured: -1, logicalCores: 8),
+          8);
+    });
+
+    test('ubatch on a Pixel 8 Pro-sized RAM budget', () {
+      // ~3.5 GB free -> 256; plenty of RAM keeps 512.
+      expect(TpsOptimizerService.ubatchForDevice(availableRamMb: 3567), 256);
+      expect(TpsOptimizerService.ubatchForDevice(availableRamMb: 9000), 512);
+    });
+  });
+
   group('TpsProfile serialization', () {
     test('round-trips the fields the UI needs', () {
       final p = profile(workerRamGb: 8, gpuSelected: true);

@@ -100,6 +100,27 @@ class TpsOptimizerService extends GetxService {
     return 512;
   }
 
+  /// Flash attention for the Android plugin. On by default: llama.cpp needs
+  /// it for a quantized KV cache, and with f16 it is neutral to faster.
+  static int flashAttnDefault() => 1;
+
+  /// KV-cache element type for a context of [contextSize] tokens. Below 8K
+  /// the f16 cache is small and quantization only adds dequant work; from 8K
+  /// on, q8_0 halves the cache and the bandwidth attention needs.
+  static String kvCacheTypeForContext(int contextSize) {
+    return contextSize >= 8192 ? 'q8_0' : 'f16';
+  }
+
+  /// Threads for the Android plugin. An explicit cluster-view setting wins,
+  /// clamped to the device's logical cores; otherwise every core is used
+  /// (the old default).
+  static int androidThreads(
+      {required int configured, required int logicalCores}) {
+    final maxThreads = logicalCores.clamp(1, 256);
+    if (configured > 0) return configured.clamp(1, maxThreads);
+    return maxThreads;
+  }
+
   final HiveService _hive = Get.find<HiveService>();
   final DeviceInfoService _device = Get.find<DeviceInfoService>();
   final InferenceService _inference = Get.find<InferenceService>();

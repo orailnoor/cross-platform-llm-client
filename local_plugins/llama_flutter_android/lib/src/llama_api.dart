@@ -33,6 +33,12 @@ class ModelConfig {
     required this.contextSize,
     this.nGpuLayers,
     this.mmprojPath,
+    this.nThreadsBatch,
+    this.nBatch,
+    this.nUbatch,
+    this.flashAttn,
+    this.kvTypeK,
+    this.kvTypeV,
   });
 
   /// Absolute path to the `.gguf` model file on device storage.
@@ -52,6 +58,24 @@ class ModelConfig {
   /// Null or 0 = CPU only. 99 = full offload (clamped to model's layer count).
   int? nGpuLayers;
 
+  /// Threads for prompt/batch processing. Null or 0 = same as [nThreads].
+  int? nThreadsBatch;
+
+  /// Logical batch size (prompt chunks, max tokens per decode).
+  /// Null or 0 keeps the plugin default (512).
+  int? nBatch;
+
+  /// Physical micro-batch size. Null or 0 keeps llama.cpp's default (512).
+  int? nUbatch;
+
+  /// Flash attention: -1 auto, 0 off, 1 on. Null keeps llama.cpp's auto.
+  int? flashAttn;
+
+  /// KV-cache element type for K/V: 'f16' (default), 'q8_0', 'q4_0', ...
+  /// A quantized cache requires flash attention (the plugin enables it).
+  String? kvTypeK;
+  String? kvTypeV;
+
   Object encode() {
     return <Object?>[
       modelPath,
@@ -59,6 +83,12 @@ class ModelConfig {
       contextSize,
       nGpuLayers,
       mmprojPath,
+      nThreadsBatch,
+      nBatch,
+      nUbatch,
+      flashAttn,
+      kvTypeK,
+      kvTypeV,
     ];
   }
 
@@ -70,6 +100,12 @@ class ModelConfig {
       contextSize: result[2]! as int,
       nGpuLayers: result[3] as int?,
       mmprojPath: result[4] as String?,
+      nThreadsBatch: result.length > 5 ? result[5] as int? : null,
+      nBatch: result.length > 6 ? result[6] as int? : null,
+      nUbatch: result.length > 7 ? result[7] as int? : null,
+      flashAttn: result.length > 8 ? result[8] as int? : null,
+      kvTypeK: result.length > 9 ? result[9] as String? : null,
+      kvTypeV: result.length > 10 ? result[10] as String? : null,
     );
   }
 }

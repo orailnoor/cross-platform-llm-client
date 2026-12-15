@@ -134,6 +134,7 @@ class InferenceEngine {
     // â”€â”€ GPU Detection â”€â”€
     int gpuLayers = 0;
     String gpuNameStr = '';
+    int freeRamBytes = 0;
 
     try {
       if (!allowGgufGpu) {
@@ -141,6 +142,7 @@ class InferenceEngine {
       }
       final gpu = await _controller!.detectGpu();
       gpuNameStr = gpu.gpuName;
+      freeRamBytes = gpu.freeRamBytes;
 
       print('[Inference] GPU: ${gpu.gpuName}');
       print('[Inference]   Vulkan: ${gpu.vulkanSupported}');
@@ -173,6 +175,16 @@ class InferenceEngine {
 
     // â”€â”€ Thread Tuning â”€â”€
     int threads = Platform.numberOfProcessors.clamp(1, 256);
+    // The cluster view's CPU allocation wins when set; otherwise keep every
+    // logical core (the old default). Swept on the Pixel 8 Pro.
+    var configuredThreads = 0;
+    try {
+      configuredThreads = Get.find<ClusterService>().cpuThreads.value;
+    } catch (_) {}
+    threads = TpsOptimizerService.androidThreads(
+      configured: configuredThreads,
+      logicalCores: Platform.numberOfProcessors,
+    );
 
     // Google Tensor SoC (Pixel 6/7/8) has known Q4_K_M dequant bugs
     // that corrupt logits at >1 thread on Gemma models. Force single-threaded
@@ -194,12 +206,45 @@ class InferenceEngine {
     } catch (_) {}
 
     // â”€â”€ Load â”€â”€
+    // Tuning overrides stay user-tunable through Hive settings (no UI needed):
+    // tps_n_batch, tps_n_ubatch, tps_threads_batch, tps_flash_attn,
+    // tps_kv_cache_type, tps_kv_cache_type_k/_v.
+    int settingInt(String key, int fallback) {
+      try {
+        return Get.find<HiveService>().getSetting<int>(key) ?? fallback;
+      } catch (_) {
+        return fallback;
+      }
+    }
+
+    String settingString(String key, String fallback) {
+      try {
+        return Get.find<HiveService>().getSetting<String>(key) ?? fallback;
+      } catch (_) {
+        return fallback;
+      }
+    }
+
+    final freeRamMb = freeRamBytes > 0 ? freeRamBytes ~/ (1024 * 1024) : 0;
+    final kvType = settingString('tps_kv_cache_type',
+        TpsOptimizerService.kvCacheTypeForContext(contextSize));
+    final flashAttn =
+        settingInt('tps_flash_attn', TpsOptimizerService.flashAttnDefault());
+    final nUbatch = settingInt('tps_n_ubatch',
+        TpsOptimizerService.ubatchForDevice(availableRamMb: freeRamMb));
+
     final visionError = await _controller!.loadModel(
       modelPath: modelPath,
       threads: threads,
       contextSize: contextSize,
       gpuLayers: gpuLayers,
       mmprojPath: mmprojPath,
+      threadsBatch: settingInt('tps_threads_batch', 0),
+      nBatch: settingInt('tps_n_batch', 0),
+      nUbatch: nUbatch,
+      flashAttn: flashAttn,
+      kvTypeK: settingString('tps_kv_cache_type_k', kvType),
+      kvTypeV: settingString('tps_kv_cache_type_v', kvType),
     );
     _hasLoadedModel = true;
     _ggufVisionLoaded = mmprojPath != null && visionError == null;
@@ -210,7 +255,7 @@ class InferenceEngine {
     final accel = gpuLayers > 0
         ? 'GPU ($gpuLayers layers, $gpuNameStr)'
         : 'CPU ($threads threads)';
-    print('[Inference] âœ“ Model loaded: $accel, ctx=$contextSize');
+    print('[Inference] âœ“ Model loaded: $accel, ctx=$contextSize, ubatch $nUbatch, flash_attn $flashAttn, kv $kvType');
 
     return LoadResult(
       success: true,
@@ -587,16 +632,18 @@ class InferenceEngine {
       },
     );
 
-    // Prefill timeout
-    _idleTimer = Timer(const Duration(seconds: 60), () {
+    // Prefill timeout. Phones prefill at roughly 15-20 tok/s, so a 60 s
+    // budget already failed prompts around 1K tokens; once the first token
+    // arrives the per-token stall timeout takes over.
+    _idleTimer = Timer(const Duration(seconds: 180), () {
       if (tokenCount == 0) {
         finish(
             'ERROR: Model did not respond. Try a smaller model or shorter conversation.');
       }
     });
 
-    // Hard timeout
-    Future.delayed(_hardTimeout(maxTokens, minSeconds: 180), () {
+    // Hard timeout: prefill plus the requested tokens must fit.
+    Future.delayed(_hardTimeout(maxTokens, minSeconds: 300), () {
       if (!completed) {
         final partial = buffer.toString();
         finish(partial.isEmpty
