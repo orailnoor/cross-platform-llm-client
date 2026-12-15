@@ -52,7 +52,11 @@ class AgentView extends GetView<AgentController> {
                 children: [
                   if (shellSupported) const _ShellPane(),
                   const _AgentPane(),
-                  const _WebPane(),
+                  // Keep the slot so the index stays valid, but only mount
+                  // the platform WebView once it was opened.
+                  controller.webShown.value
+                      ? const _WebPane()
+                      : const SizedBox.shrink(),
                 ],
               ),
             ),

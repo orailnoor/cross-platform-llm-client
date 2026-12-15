@@ -101,12 +101,62 @@ class AgentWebviewService extends GetxService {
     consoleLines.clear();
   }
 
-  Widget buildView(BuildContext context) => handle.buildView(context);
+  /// Whether some widget currently owns the WebView mount. A platform view
+  /// can only live in one widget at a time: mounting the same handle twice
+  /// corrupts the element tree (Flutter asserts `_dependents.isEmpty`).
+  bool _viewOwner = false;
+
+  bool acquireView() {
+    if (_viewOwner) return false;
+    _viewOwner = true;
+    return true;
+  }
+
+  void releaseView() => _viewOwner = false;
+
+  Widget buildView(BuildContext context) => AgentWebviewHost(service: this);
 
   @override
   void onClose() {
     _handle?.dispose();
     _handle = null;
     super.onClose();
+  }
+}
+
+/// Renders the agent's WebView exactly once. A second host (another tab that
+/// stays alive in an IndexedStack) gets a note instead of a second mount.
+class AgentWebviewHost extends StatefulWidget {
+  final AgentWebviewService service;
+  const AgentWebviewHost({super.key, required this.service});
+
+  @override
+  State<AgentWebviewHost> createState() => _AgentWebviewHostState();
+}
+
+class _AgentWebviewHostState extends State<AgentWebviewHost> {
+  late final bool _owns = widget.service.acquireView();
+
+  @override
+  void dispose() {
+    if (_owns) widget.service.releaseView();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!_owns) {
+      return const Center(
+        child: Padding(
+          padding: EdgeInsets.all(16),
+          child: Text(
+            'The agent WebView is already open in another tab.',
+            textAlign: TextAlign.center,
+            style: TextStyle(fontSize: 13),
+          ),
+        ),
+      );
+    }
+    return widget.service.handle.buildView(context);
   }
 }

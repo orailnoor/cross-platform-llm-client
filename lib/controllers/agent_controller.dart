@@ -103,8 +103,13 @@ ${shell ? '' : '\nThis device has no shell: do not use CMD: steps.'}${webview ? 
 
   final modeIndex = 0.obs; // 0 = Shell, 1 = Agent, 2 = Web
 
+  /// The Web segment mounts a live platform WebView; it is only built once
+  /// the user actually opens it (and stays mounted afterwards).
+  final webShown = false.obs;
+
   void setMode(int index) {
     if (index < 0 || index > 2) return;
+    if (index == 2) webShown.value = true;
     if (index == modeIndex.value) return;
     modeIndex.value = index;
   }
