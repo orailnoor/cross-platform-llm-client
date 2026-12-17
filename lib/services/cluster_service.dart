@@ -208,6 +208,14 @@ class ClusterService extends GetxService {
   final found = <ClusterWorker>[].obs;
   final isScanning = false.obs;
 
+  /// Pair and reconnect workers without a QR code: saved workers are looked
+  /// up again and nearby/fixed ones are added automatically on start.
+  final autoConnect = false.obs;
+
+  /// Fixed worker endpoints ("host:port") tried on start when [autoConnect]
+  /// is on.
+  final autoEndpoints = <String>[].obs;
+
   /// This phone's worker service.
   final worker = const ClusterWorkerStatus(state: 'stopped').obs;
   final _workerRequested = false.obs;
@@ -262,6 +270,12 @@ class ClusterService extends GetxService {
     scheduleMode.value =
         _hive.getSetting<String>(AppConstants.keyClusterScheduleMode) ??
             'smart';
+    autoConnect.value =
+        _hive.getSetting<bool>(AppConstants.keyClusterAutoConnect) ?? false;
+    autoEndpoints.assignAll(
+        (_hive.getSetting<List>(AppConstants.keyClusterAutoEndpoints) ??
+                const [])
+            .whereType<String>());
     localWeight.value =
         (_hive.getSetting<num>(AppConstants.keyClusterLocalWeight) ?? 100)
             .toDouble()
@@ -299,12 +313,44 @@ class ClusterService extends GetxService {
       refreshWorkerStatus().then((_) {
         if (worker.value.running) _watchWorker();
       });
-      // A worker runs at full speed only while PrivateLM is on screen (it
-      // borrows the app's priority), so keep the screen on while sharing.
       ever<ClusterWorkerStatus>(worker, (_) => _updateKeepScreenOn());
       ever<bool>(serving, (_) => _updateKeepScreenOn());
       refreshWifiAddress();
+      if (autoConnect.value) unawaited(autoConnectNow());
     }
+  }
+
+  /// Reconnects to saved workers, retries their moved addresses and adds
+  /// fixed/nearby workers without a QR code. Opt-in via [autoConnect].
+  Future<void> autoConnectNow() async {
+    if (!autoConnect.value || !isSupported) return;
+    final log = Get.find<AppLogService>();
+    await relocateWorkers();
+    for (final raw in autoEndpoints.toList()) {
+      final endpoint = raw.trim();
+      if (endpoint.isEmpty || workers.any((w) => w.endpoint == endpoint)) {
+        continue;
+      }
+      final error = await addManual(endpoint);
+      if (error != null) {
+        log.warning('[Cluster] Auto-connect $endpoint: $error');
+      } else {
+        log.info('[Cluster] Auto-connected $endpoint');
+      }
+    }
+    await scanNearby();
+  }
+
+  Future<void> setAutoConnect(bool value) async {
+    autoConnect.value = value;
+    await _hive.setSetting(AppConstants.keyClusterAutoConnect, value);
+    if (value) unawaited(autoConnectNow());
+  }
+
+  Future<void> setAutoEndpoints(List<String> endpoints) async {
+    autoEndpoints.assignAll(endpoints);
+    await _hive.setSetting(
+        AppConstants.keyClusterAutoEndpoints, endpoints);
   }
 
   Future<void> refreshLocalGpuDevices({bool benchmark = true}) async {
@@ -837,12 +883,38 @@ class ClusterService extends GetxService {
     try {
       if (isDesktopBridge) {
         found.clear();
+        if (Get.isRegistered<MeshClusterService>()) {
+          final peers =
+              await Get.find<MeshClusterService>().discoverLan(force: true);
+          for (final peer in peers) {
+            final rpc = peer.rpcEndpoint;
+            if (rpc == null) continue;
+            final separator = rpc.lastIndexOf(':');
+            if (separator <= 0) continue;
+            final port = int.tryParse(rpc.substring(separator + 1));
+            if (port == null || port <= 0) continue;
+            found.add(ClusterWorker(
+              name: peer.name,
+              host: rpc.substring(0, separator),
+              port: port,
+              id: peer.id,
+            ));
+          }
+        }
         return;
       }
       final list = await LlamaCluster.discover();
       final selfHosts = await _selfHosts();
-      found.assignAll(
-          list.where((w) => !isAdded(w) && !selfHosts.contains(w.host)));
+      final candidates = list
+          .where((w) => !isAdded(w) && !selfHosts.contains(w.host))
+          .toList();
+      found.assignAll(candidates);
+      if (autoConnect.value) {
+        for (final w in candidates) {
+          await addFound(w);
+        }
+        found.clear();
+      }
     } finally {
       isScanning.value = false;
     }

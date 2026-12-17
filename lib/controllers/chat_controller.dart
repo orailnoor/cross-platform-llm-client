@@ -1018,6 +1018,35 @@ class ChatController extends GetxController {
     }
   }
 
+  /// Drops the last answer (and any error turns after the last prompt) and
+  /// generates it again from the same user message.
+  Future<void> regenerateLast() async {
+    if (isLoading.value || isStreaming.value) return;
+    final lastUser = messages.lastIndexWhere((m) => m.role == 'user');
+    if (lastUser < 0) return;
+    // Nothing to regenerate when no answer followed the last prompt.
+    if (!messages.skip(lastUser + 1).any((m) => m.role == 'assistant')) return;
+
+    final userMsg = messages[lastUser];
+    // Remove the prompt and every reply after it; sendMessage() re-adds the
+    // prompt, so the model sees exactly the same history as before.
+    while (messages.length > lastUser) {
+      final removed = messages.removeLast();
+      await _hive.deleteMessage(removed.id);
+    }
+
+    // Restore the composer from the removed prompt. The saved content already
+    // includes an attached file's text, so only the text and the image are put
+    // back (restoring the file too would inline it twice).
+    textController.text = userMsg.content;
+    inputText.value = userMsg.content;
+    if (userMsg.imageBase64 != null || userMsg.imagePath != null) {
+      selectedImagePath.value = userMsg.imagePath;
+      selectedImageBase64.value = userMsg.imageBase64;
+    }
+    await sendMessage();
+  }
+
   /// Runs one image generation (local or on a mesh device) with the shared
   /// progress meter and system notification. Returns the assistant response:
   /// `[IMAGE_BASE64]…` on success, a readable failure text otherwise.

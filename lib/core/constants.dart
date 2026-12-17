@@ -90,6 +90,8 @@ class AppConstants {
   // change clears it so the optimizer never overrides the user again.
   static const String keyTpsThreadsAuto = 'tps_threads_auto';
   static const String keyClusterBenchmark = 'cluster_benchmark';
+  static const String keyClusterAutoConnect = 'cluster_auto_connect';
+  static const String keyClusterAutoEndpoints = 'cluster_auto_endpoints';
   static const String keyImageSteps = 'image_steps';
   static const String keyImageGenForceCpu = 'image_gen_force_cpu';
   static const String keyImageGenBackend = 'image_gen_backend';

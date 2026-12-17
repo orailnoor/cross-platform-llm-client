@@ -63,6 +63,8 @@ class ChatView extends GetView<ChatController> {
             final streaming = controller.isStreaming.value;
             final text = controller.streamingResponse.value;
             final n = controller.messages.length;
+            final lastAssistant =
+                controller.messages.lastIndexWhere((m) => m.role == 'assistant');
             return NotificationListener<ScrollUpdateNotification>(
               onNotification: (note) {
                 if (note.dragDetails != null && streaming) {
@@ -82,7 +84,12 @@ class ChatView extends GetView<ChatController> {
                   if (i == n && streaming) {
                     return _streamBubble(context, text, isDark);
                   }
-                  return ChatBubble(message: controller.messages[i]);
+                  return ChatBubble(
+                    message: controller.messages[i],
+                    onRegenerate: !streaming && i == lastAssistant
+                        ? controller.regenerateLast
+                        : null,
+                  );
                 },
               ),
             );

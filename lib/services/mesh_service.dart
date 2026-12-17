@@ -146,6 +146,23 @@ class MeshPeerMeta {
       pairedAtMs: pairedAtMs);
 }
 
+/// Another PrivateLM device found on the local network.
+class LanPeer {
+  final String id;
+  final String name;
+  final String controlEndpoint;
+
+  /// The peer's llama.cpp RPC endpoint, if it runs a worker.
+  final String? rpcEndpoint;
+
+  const LanPeer({
+    required this.id,
+    required this.name,
+    required this.controlEndpoint,
+    this.rpcEndpoint,
+  });
+}
+
 class MeshClusterService extends GetxService with WidgetsBindingObserver {
   final HiveService _hive = Get.find<HiveService>();
 
@@ -260,6 +277,10 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
   /// retries instead.
   bool _applyingSettings = false;
 
+  /// Result of the last LAN probe, reused briefly by autoconnect.
+  List<LanPeer> _lanPeers = const [];
+  DateTime? _lastLanScan;
+
   /// Nodes learned through announcements or heartbeats (they may not be RPC
   /// workers of ours — e.g. our master). Persisted so elections and
   /// heartbeats survive an app restart.
@@ -329,6 +350,7 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
     // Which master we followed before the restart. Without this every device
     // would claim mastership again on start (see enableCluster).
     masterId.value = _hive.getSetting<String>('mesh_master_id');
+    unawaited(_pruneAnnounced());
     // Migration from the old Master/Worker switch.
     final wasEnabled =
         _hive.getSetting<bool>('mesh_cluster_enabled') ??
@@ -726,6 +748,67 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
     _runElection(reason: 'discovered ${peer.name}');
   }
 
+  /// Probes the local /24 subnets for other PrivateLM mesh control planes.
+  /// Found devices are remembered as announced peers and returned. Results
+  /// are reused for [cacheFor] unless [force] is set, so autoconnect doesn't
+  /// walk the whole subnet on every tick.
+  Future<List<LanPeer>> discoverLan({
+    bool force = false,
+    Duration cacheFor = const Duration(seconds: 30),
+  }) async {
+    final now = DateTime.now();
+    if (!force &&
+        _lastLanScan != null &&
+        now.difference(_lastLanScan!) < cacheFor) {
+      return _lanPeers;
+    }
+    final self = await _selfHostAddresses();
+    final candidates = <String>{};
+    for (final address in self) {
+      final parts = address.split('.');
+      if (parts.length != 4 || address.startsWith('127.')) continue;
+      for (var i = 1; i <= 254; i++) {
+        candidates.add('${parts[0]}.${parts[1]}.${parts[2]}.$i');
+      }
+    }
+    candidates.removeAll(self);
+    final peers = <String, LanPeer>{};
+    final list = candidates.toList();
+    const batchSize = 64;
+    for (var i = 0; i < list.length; i += batchSize) {
+      final batch = list.skip(i).take(batchSize);
+      final replies = await Future.wait(batch.map((ip) async {
+        final endpoint = '$ip:$controlPort';
+        final info = await _fetchInfo(endpoint);
+        return info == null ? null : (endpoint: endpoint, info: info);
+      }));
+      for (final reply in replies) {
+        if (reply == null) continue;
+        final info = reply.info;
+        final id = info['id'] as String?;
+        if (id == null || id == nodeId || peers.containsKey(id)) continue;
+        final name = (info['name'] as String?)?.trim() ?? '';
+        final rpc = info['rpcEndpoint'] as String?;
+        peers[id] = LanPeer(
+          id: id,
+          name: name.isEmpty ? reply.endpoint : name,
+          controlEndpoint:
+              (info['controlEndpoint'] as String?) ?? reply.endpoint,
+          rpcEndpoint: rpc == null || rpc.isEmpty ? null : rpc,
+        );
+      }
+    }
+    _lastLanScan = now;
+    _lanPeers = peers.values.toList();
+    if (_lanPeers.isNotEmpty) {
+      for (final peer in _lanPeers) {
+        _rememberAnnounced(peer.id, peer.name, peer.controlEndpoint);
+      }
+      _rebuildNodes();
+    }
+    return _lanPeers;
+  }
+
   /// One autoconnect round: re-announce, rejoin every remembered peer and (in
   /// open mode) also scan for RPC workers. Discovery already covers masters
   /// without a worker and networks that filter broadcasts.
@@ -737,11 +820,19 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
     if (_passcodeKey != null) return;
     final cluster = Get.find<ClusterService>();
     if (!ClusterService.isSupported || cluster.isScanning.value) return;
-    try {
-      await cluster.scanNearby();
-    } catch (e) {
-      _log('error', message: 'Autoconnect: nearby search failed: $e');
-      return;
+    // Walking the whole subnet every 15 s is too much on desktop; the LAN
+    // probe already caches its result for a while.
+    final throttled = ClusterService.isDesktopBridge &&
+        _lastLanScan != null &&
+        DateTime.now().difference(_lastLanScan!) <
+            const Duration(seconds: 60);
+    if (!throttled) {
+      try {
+        await cluster.scanNearby();
+      } catch (e) {
+        _log('error', message: 'Autoconnect: nearby search failed: $e');
+        return;
+      }
     }
     var joined = false;
     for (final worker in cluster.found.toList()) {
@@ -1167,6 +1258,80 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
   Future<void> _savePeerMeta() => _hive.setSetting('mesh_peer_meta', {
         for (final e in _peerMeta.entries) e.key: e.value.toMap(),
       });
+
+  Future<void> _saveAnnounced() => _hive.setSetting('mesh_announced', {
+        for (final e in _announced.entries) e.key: e.value.toMap(),
+      });
+
+  /// Forgets a device from the list: drops its announcement cache entry and
+  /// saved control metadata. A paired device's cluster worker is removed
+  /// separately by ClusterService.
+  Future<void> forgetPeer(MeshNodeInfo node) async {
+    if (node.id == nodeId) return;
+    var changed = _announced.remove(node.id) != null;
+    final rpc = node.rpcEndpoint;
+    if (rpc != null && _peerMeta.remove(rpc) != null) {
+      await _savePeerMeta();
+      changed = true;
+    }
+    if (!changed) return;
+    await _saveAnnounced();
+    _rebuildNodes();
+  }
+
+  /// How long an announced (never paired) peer may stay unreachable before
+  /// it is dropped from the device list.
+  static const _announcedTtl = Duration(days: 14);
+
+  /// Drops announcement-cache entries of devices that no longer exist: our
+  /// own old entries and peers that have been unreachable for a long time.
+  /// Paired devices live in ClusterService.workers and are not touched.
+  Future<void> _pruneAnnounced() async {
+    if (_announced.isEmpty) return;
+    final self = await _selfHostAddresses();
+    final cutoff =
+        DateTime.now().millisecondsSinceEpoch - _announcedTtl.inMilliseconds;
+    final stale = <String>[];
+    for (final e in _announced.entries) {
+      final meta = e.value;
+      final host = _endpointHost(meta.controlEndpoint);
+      if (host != null && self.contains(host)) {
+        stale.add(e.key);
+        continue;
+      }
+      final lastSeen = meta.pairedAtMs > 0 ? meta.pairedAtMs : meta.sinceMs;
+      if (lastSeen <= cutoff && await _fetchInfo(meta.controlEndpoint) == null) {
+        stale.add(e.key);
+      }
+    }
+    if (stale.isEmpty) return;
+    for (final id in stale) {
+      _announced.remove(id);
+    }
+    await _saveAnnounced();
+    _rebuildNodes();
+    _log('prune', message: 'Removed ${stale.length} stale announced device(s)');
+  }
+
+  String? _endpointHost(String endpoint) {
+    final separator = endpoint.lastIndexOf(':');
+    if (separator <= 0) return null;
+    return endpoint.substring(0, separator);
+  }
+
+  Future<Set<String>> _selfHostAddresses() async {
+    final hosts = <String>{'127.0.0.1', '::1', 'localhost'};
+    final wifi = _selfLanAddress();
+    if (wifi != null && wifi.isNotEmpty) hosts.add(wifi);
+    try {
+      for (final iface in await NetworkInterface.list()) {
+        for (final addr in iface.addresses) {
+          hosts.add(addr.address);
+        }
+      }
+    } catch (_) {}
+    return hosts;
+  }
 
   // ── Heartbeat ──────────────────────────────────────────────────────────
 

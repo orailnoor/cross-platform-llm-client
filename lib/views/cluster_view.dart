@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
@@ -7,9 +8,13 @@ import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 
 import '../core/constants.dart';
+import '../core/haptics.dart';
 import '../core/platform_caps.dart';
 import '../core/ui.dart';
+import '../controllers/model_controller.dart';
 import '../services/cluster_service.dart';
+import '../services/device_info_native.dart';
+import '../services/download_service.dart';
 import '../services/inference_service.dart';
 import '../services/lan_model_share_service.dart';
 import '../services/mesh/mesh_logic.dart';
@@ -326,11 +331,167 @@ class _ClusterViewState extends State<ClusterView> {
                 ].join(' · '),
                 trailing: m.isLocal
                     ? StatusDot(t.green, size: 10)
-                    : Icon(Icons.hub_rounded, size: 18, color: t.muted),
+                    : Row(mainAxisSize: MainAxisSize.min, children: [
+                        if (!m.isSystem) ...[
+                          PillButton(
+                            label: 'Join pool',
+                            primary: true,
+                            onPressed: () => _joinPool(m),
+                          ),
+                          const SizedBox(width: 6),
+                        ],
+                        PillButton(
+                          label: 'Manage',
+                          onPressed: () => _managePool(m),
+                        ),
+                      ]),
               ),
         ]),
       ]);
     });
+  }
+
+  /// Joins the pool that serves an already hosted model. When the weights
+  /// fit into this device's free RAM next to the running app, a second copy
+  /// is loaded (a replica that can take over); otherwise this device joins
+  /// as an RPC worker and shares compute.
+  Future<void> _joinPool(MeshHostedModel m) async {
+    if (m.isImage) {
+      showToast('Image models',
+          'Image models join the pool through the image host automatically.',
+          tone: ToastTone.warning);
+      return;
+    }
+    double? sizeMb;
+    try {
+      final dir = await Get.find<DownloadService>().modelsDir;
+      final file = File('$dir/${m.modelName}');
+      if (await file.exists()) sizeMb = await file.length() / (1024 * 1024);
+    } catch (_) {}
+    double freeMb = 0;
+    try {
+      final info = await getDeviceInfo();
+      freeMb = ((info['availableRamGB'] as num?) ?? 0) * 1024;
+    } catch (_) {}
+
+    // Weights + context/KV cache + headroom for the app itself.
+    final fits = sizeMb != null && freeMb > 0 && sizeMb * 1.2 + 512 < freeMb;
+    if (fits) {
+      Haptics.selectionClick();
+      try {
+        await Get.find<ModelController>().loadModel(m.modelName);
+        showToast('Pool joined: replica',
+            '${m.modelName} is loaded here too and can take over.',
+            tone: ToastTone.success);
+      } catch (e) {
+        showToast('Could not replicate', '$e', tone: ToastTone.error);
+      }
+      return;
+    }
+    if (cluster.worker.value.running) {
+      showToast('Already in the pool',
+          'This device already contributes as a worker.',
+          tone: ToastTone.success);
+      return;
+    }
+    Haptics.selectionClick();
+    try {
+      await cluster.startWorker();
+      showToast('Pool joined: worker',
+          sizeMb == null || freeMb == 0
+              ? 'The model is not on this device; contributing compute instead.'
+              : 'The model does not fit into RAM here; contributing compute instead.',
+          tone: ToastTone.success);
+    } catch (e) {
+      showToast('Could not join the pool', '$e', tone: ToastTone.error);
+    }
+  }
+
+  /// Overview of the devices serving one model, with the actions that apply
+  /// to this device (leave the pool, unload a replica).
+  Future<void> _managePool(MeshHostedModel m) async {
+    final inference = Get.find<InferenceService>();
+    final action = await showAppSheet<String>(
+      context,
+      title: 'Model pool',
+      subtitle: m.modelName,
+      builder: (ctx) => Obx(() {
+        final t = AppTokens.of(ctx);
+        final hosts = mesh.nodes
+            .where((n) =>
+                n.online && n.modelLoaded && (n.modelName ?? '') == m.modelName)
+            .toList();
+        final workerRunning = cluster.worker.value.running;
+        final localReplica = inference.isModelLoaded.value &&
+            inference.loadedModelName.value == m.modelName;
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            AppGroup(dividerIndent: 56, children: [
+              if (hosts.isEmpty)
+                AppRow(
+                  icon: Icons.memory_rounded,
+                  title: 'Nobody hosts it right now',
+                  subtitle: 'The pool disbands when the last host leaves.',
+                )
+              else
+                for (final h in hosts)
+                  AppRow(
+                    icon: h.id == mesh.nodeId
+                        ? Icons.computer_rounded
+                        : Icons.smartphone_rounded,
+                    title: h.id == mesh.nodeId ? '${h.name} · this device' : h.name,
+                    subtitle: [
+                      'host',
+                      if (h.splitSummary != null) 'split: ${h.splitSummary}',
+                      if (h.rpcEndpoint != null) h.rpcEndpoint!,
+                    ].join(' · '),
+                    trailing: h.isMaster
+                        ? Text('Master', style: t.caption)
+                        : null,
+                  ),
+              AppRow(
+                icon: Icons.settings_ethernet_rounded,
+                title: 'This device',
+                subtitle: workerRunning
+                    ? 'contributing as worker'
+                    : localReplica
+                        ? 'hosting a replica'
+                        : 'not in the pool',
+                trailing: StatusDot(
+                    workerRunning || localReplica ? t.green : t.muted,
+                    size: 10),
+              ),
+            ]),
+            const SizedBox(height: 16),
+            if (workerRunning)
+              TonalButton.destructive(ctx,
+                  label: 'Leave pool (stop worker)',
+                  onTap: () => Navigator.pop(ctx, 'leave'))
+            else
+              PrimaryButton(
+                label: 'Join as worker',
+                icon: Icons.hub_rounded,
+                onPressed: () => Navigator.pop(ctx, 'join'),
+              ),
+            if (localReplica) ...[
+              const SizedBox(height: 10),
+              TonalButton.destructive(ctx,
+                  label: 'Unload replica',
+                  onTap: () => Navigator.pop(ctx, 'unload')),
+            ],
+          ],
+        );
+      }),
+    );
+    switch (action) {
+      case 'join':
+        await cluster.startWorker();
+      case 'leave':
+        await cluster.stopWorker();
+      case 'unload':
+        await Get.find<ModelController>().unloadModel();
+    }
   }
 
   Future<void> _nodeSheet(MeshNodeInfo node) async {
@@ -418,9 +579,10 @@ class _ClusterViewState extends State<ClusterView> {
             tone: ToastTone.error, duration: const Duration(seconds: 6));
       }
     } else if (action == 'remove') {
-      final w = Get.find<ClusterService>().workers.firstWhereOrNull(
-          (w) => '${w.host}:${w.port}' == node.rpcEndpoint);
+      final w = cluster.workers
+          .firstWhereOrNull((w) => '${w.host}:${w.port}' == node.rpcEndpoint);
       if (w != null) await cluster.remove(w);
+      await mesh.forgetPeer(node);
     }
   }
 
@@ -520,6 +682,26 @@ class _ClusterViewState extends State<ClusterView> {
           label: 'Enter IP',
           icon: Icons.keyboard_rounded,
           onPressed: () => _enterIp(context),
+        ),
+      ]),
+      const SizedBox(height: 12),
+      AppGroup(dividerIndent: 60, children: [
+        AppRow(
+          icon: Icons.wifi_tethering_rounded,
+          title: 'Auto-Connect',
+          subtitle: 'Reconnect and pair devices without a QR code',
+          trailing: Switch(
+            value: cluster.autoConnect.value,
+            onChanged: (v) => cluster.setAutoConnect(v),
+          ),
+        ),
+        AppRow(
+          icon: Icons.dns_rounded,
+          title: 'Fixed addresses',
+          subtitle: cluster.autoEndpoints.isEmpty
+              ? 'None – tap to add e.g. 192.168.1.93:50052'
+              : cluster.autoEndpoints.join(', '),
+          onTap: () => _editAutoEndpoints(context),
         ),
       ]),
       if (cluster.found.isNotEmpty) ...[
@@ -714,6 +896,22 @@ class _ClusterViewState extends State<ClusterView> {
     if (input != null) await _report(cluster.addManual(input));
   }
 
+  Future<void> _editAutoEndpoints(BuildContext context) async {
+    final input = await showAppSheet<String>(
+      context,
+      title: 'Fixed addresses',
+      subtitle: 'Comma-separated, tried automatically on start',
+      builder: (_) =>
+          _AutoEndpointsSheet(initial: cluster.autoEndpoints.join(', ')),
+    );
+    if (input == null) return;
+    await cluster.setAutoEndpoints(input
+        .split(',')
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty)
+        .toList());
+  }
+
   Future<void> _report(Future<String?> adding) async {
     final error = await adding;
     if (error != null) {
@@ -864,6 +1062,45 @@ class _WorkerIpEntrySheetState extends State<_WorkerIpEntrySheet> {
         ),
         const SizedBox(height: 16),
         PrimaryButton(label: 'Add', onPressed: _submit),
+      ],
+    );
+  }
+}
+
+class _AutoEndpointsSheet extends StatefulWidget {
+  final String initial;
+  const _AutoEndpointsSheet({required this.initial});
+
+  @override
+  State<_AutoEndpointsSheet> createState() => _AutoEndpointsSheetState();
+}
+
+class _AutoEndpointsSheetState extends State<_AutoEndpointsSheet> {
+  late final _controller = TextEditingController(text: widget.initial);
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _submit() => Navigator.of(context).pop(_controller.text);
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        TextField(
+          controller: _controller,
+          autofocus: true,
+          keyboardType: TextInputType.url,
+          decoration: appInputDecoration(context,
+              hint: '192.168.1.93:50052, 192.168.1.20:50052'),
+          onSubmitted: (_) => _submit(),
+        ),
+        const SizedBox(height: 16),
+        PrimaryButton(label: 'Save', onPressed: _submit),
       ],
     );
   }

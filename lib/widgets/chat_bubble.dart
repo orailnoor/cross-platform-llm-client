@@ -14,7 +14,10 @@ import '../core/haptics.dart';
 class ChatBubble extends StatelessWidget {
   final ChatMessage message;
 
-  const ChatBubble({super.key, required this.message});
+  /// Regenerates this answer. Only passed for the last assistant turn.
+  final VoidCallback? onRegenerate;
+
+  const ChatBubble({super.key, required this.message, this.onRegenerate});
 
   @override
   Widget build(BuildContext context) {
@@ -221,6 +224,8 @@ class ChatBubble extends StatelessWidget {
             child: Row(children: [
               if (answerContent.isNotEmpty)
                 _CopyButton(text: answerContent, color: muted),
+              if (onRegenerate != null)
+                _RegenButton(onPressed: onRegenerate!, color: muted),
               if (meta.isNotEmpty) ...[
                 const SizedBox(width: 6),
                 Text(meta.join(' · '),
@@ -408,6 +413,30 @@ class ChatBubble extends StatelessWidget {
               ),
             ),
           ),
+        ),
+      ),
+    );
+  }
+}
+
+class _RegenButton extends StatelessWidget {
+  final VoidCallback onPressed;
+  final Color color;
+  const _RegenButton({required this.onPressed, required this.color});
+
+  @override
+  Widget build(BuildContext context) {
+    return Tooltip(
+      message: 'Regenerate',
+      child: InkResponse(
+        onTap: () {
+          Haptics.lightImpact();
+          onPressed();
+        },
+        radius: 18,
+        child: Padding(
+          padding: const EdgeInsets.all(6),
+          child: Icon(Icons.refresh_rounded, size: 16, color: color),
         ),
       ),
     );
