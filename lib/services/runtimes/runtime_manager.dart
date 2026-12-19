@@ -1,12 +1,8 @@
 import 'runtime_engine.dart';
 import 'engines/llama_cpp_engine.dart';
-import 'engines/bitnet_cpp_engine.dart';
-import 'engines/litert_engine.dart';
 import 'engines/sd_cpp_engine.dart';
-import 'engines/exo_engine.dart';
-import 'engines/t3_code_engine.dart';
-import 'agent_mesh_engine.dart';
 import 'engines/system_ai_engine.dart';
+import 'engines/tarkh_engine.dart';
 
 class RuntimeInfo {
   final String id;
@@ -35,8 +31,9 @@ class RuntimeInfo {
     required this.lastCheckedAt,
   });
 
-  double get latestSpeed =>
-      speedTests.isEmpty ? 0 : speedTests.last.tokensPerSecond + speedTests.last.imagesPerSecond;
+  double get latestSpeed => speedTests.isEmpty
+      ? 0
+      : speedTests.last.tokensPerSecond + speedTests.last.imagesPerSecond;
 }
 
 class RuntimeManager {
@@ -60,16 +57,24 @@ class RuntimeManager {
       'Liste die fünf wichtigsten KI-Technologien 2026 auf.';
   static const int _maxSpeedTests = 10;
 
+  /// Exklusive Engine-Auswahl: nur diese IDs dürfen im Selektor
+  /// erscheinen. Alles andere (BitNet.cpp, LiteRT-LM, Exo, T3 Code,
+  /// Agent Mesh) wird aus der Registry herausgeworfen. Tarkh ist der
+  /// Client für einen quanta_core-Server (lokal oder auf einem anderen
+  /// Gerät im LAN).
+  static final Set<String> allowedEngineIds = <String>{
+    'llama_cpp', // llama.cpp
+    'sd_cpp', // Stable Diffusion.cpp
+    'system_ai', // Apple Intelligence / Gemini (je nach Plattform)
+    'tarkh', // Tarkh / quanta_core (OpenAI-kompatibler Server)
+  };
+
   static final List<RuntimeEngine Function()> _defaultFactories =
       <RuntimeEngine Function()>[
     LlamaCppEngine.new,
-    BitNetCppEngine.new,
-    LiteRtmEngine.new,
     SdCppEngine.new,
-    ExoEngine.new,
-    T3CodeEngine.new,
-    AgentMeshEngine.new,
     SystemAiEngine.new,
+    TarkhEngine.new,
   ];
 
   void _registerDefaults() {
@@ -79,6 +84,10 @@ class RuntimeManager {
   }
 
   void registerEngine(RuntimeEngine engine) {
+    // Exklusive Auswahl: IDs außerhalb der allowlistierten Engines
+    // (BitNet.cpp, LiteRT-LM, Exo, T3 Code, Agent Mesh, ...) werden
+    // ignoriert, damit sie nicht im Selektor landen.
+    if (!allowedEngineIds.contains(engine.id)) return;
     if (!_engineById.containsKey(engine.id)) {
       _engines.add(engine);
       _engineById[engine.id] = engine;
@@ -87,8 +96,13 @@ class RuntimeManager {
 
   RuntimeEngine? find(String id) => _engineById[id];
 
-  List<RuntimeEngine> get engines =>
-      List<RuntimeEngine>.unmodifiable(_engines);
+  List<RuntimeEngine> get engines {
+    // Defense in depth: auch bereits registrierte (ungewollte) Engines
+    // aus der Auswahl herausfiltern.
+    return List<RuntimeEngine>.unmodifiable(_engines
+        .where((engine) => allowedEngineIds.contains(engine.id))
+        .toList());
+  }
 
   Future<List<RuntimeInfo>> runtimeInfos({bool refresh = false}) async {
     final now = DateTime.now();
@@ -141,7 +155,8 @@ class RuntimeManager {
     try {
       availability = await engine.checkAvailability();
     } catch (e) {
-      availability = RuntimeAvailability.unavailable('Check fehlgeschlagen: $e');
+      availability =
+          RuntimeAvailability.unavailable('Check fehlgeschlagen: $e');
     }
     _availabilityCache[engine.id] = availability;
     _lastAvailabilityAt[engine.id] = now;
@@ -159,8 +174,8 @@ class RuntimeManager {
     try {
       result = await engine.benchmark(prompt: prompt, maxTokens: maxTokens);
     } catch (e) {
-      result =
-          BenchmarkResult(success: false, error: 'Benchmark fehlgeschlagen: $e');
+      result = BenchmarkResult(
+          success: false, error: 'Benchmark fehlgeschlagen: $e');
     }
     final history = List<BenchmarkResult>.from(
         _speedTests[engineId] ?? const <BenchmarkResult>[]);

@@ -21,6 +21,10 @@ import '../services/node_background_service.dart';
 import '../services/shizuku_service.dart';
 import '../models/agent_mesh_host.dart';
 import '../services/t3_agent_service.dart';
+import '../services/runtimes/engines/tarkh_engine.dart';
+import '../services/tarkh_local_engine_service.dart';
+import '../services/tarkh_apple_engine_service.dart';
+import '../services/download_service.dart';
 import 'cluster_view.dart';
 import 'resources_view.dart';
 import 'log_view.dart';
@@ -89,6 +93,14 @@ class SettingsView extends GetView<SettingsController> {
                     ? 'Not configured'
                     : _t3CodeSubtitle(),
                 builder: (ctx) => const _T3SettingsSection(),
+                reactive: false,
+              ),
+              _navRow(
+                context,
+                icon: Icons.hub_rounded,
+                title: 'Tarkh server',
+                value: _tarkhSubtitle(),
+                builder: (ctx) => const _TarkhSettingsSection(),
                 reactive: false,
               ),
               _navRow(
@@ -318,7 +330,9 @@ class SettingsView extends GetView<SettingsController> {
     final mesh = Get.find<AgentMeshService>();
     final host = mesh.currentHost;
     if (mesh.isConnected.value) {
-      return host == null ? 'Connected' : 'Connected · ${host.host}:${host.port}';
+      return host == null
+          ? 'Connected'
+          : 'Connected · ${host.host}:${host.port}';
     }
     return mesh.status.value == 'connecting'
         ? 'Connecting…'
@@ -346,8 +360,8 @@ class SettingsView extends GetView<SettingsController> {
 
   void _showAgentMeshSheet(BuildContext context) {
     Haptics.selectionClick();
-    showAppSheet(
-        context, title: 'Agent Mesh', builder: (ctx) => _AgentMeshSheet());
+    showAppSheet(context,
+        title: 'Agent Mesh', builder: (ctx) => _AgentMeshSheet());
   }
 
   Widget _buildSystemPromptGroup(BuildContext context) {
@@ -601,6 +615,15 @@ class SettingsView extends GetView<SettingsController> {
         (hive.getSetting<String>(AppConstants.keyT3ServerUrl) ?? '').trim();
     if (url.isEmpty) return '';
     return agent.isConnected.value ? 'Connected · $url' : url;
+  }
+
+  String _tarkhSubtitle() {
+    // Dependency, damit die Zeile nach dem Speichern im Tarkh-Bereich neu baut.
+    TarkhEngine.settingsRevision.value;
+    final hive = Get.find<HiveService>();
+    final url =
+        (hive.getSetting<String>(AppConstants.keyTarkhServerUrl) ?? '').trim();
+    return url.isEmpty ? 'Not configured · ${TarkhEngine.defaultBaseUrl}' : url;
   }
 
   Widget _buildFontSizeRow(BuildContext context) {
@@ -887,8 +910,8 @@ class SettingsView extends GetView<SettingsController> {
                 padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
                 child: PillButton(
                   label: 'Reset to default',
-                  onPressed: () =>
-                      controller.setContextSize(AppConstants.defaultContextSize),
+                  onPressed: () => controller
+                      .setContextSize(AppConstants.defaultContextSize),
                 ),
               ),
             ),
@@ -946,7 +969,7 @@ class SettingsView extends GetView<SettingsController> {
               AppNotice(warning,
                   icon: Icons.warning_amber_rounded, color: warnColor),
           ],
-        );
+    );
   }
 
   Widget _buildImageGenerationGroup(BuildContext context) {
@@ -1092,7 +1115,8 @@ class SettingsView extends GetView<SettingsController> {
       AppRow(
         icon: Icons.notifications_active_outlined,
         title: 'Run node in background',
-        subtitle: 'Keeps the mesh node and API server alive while in background',
+        subtitle:
+            'Keeps the mesh node and API server alive while in background',
         trailing: Switch(
           value: node.enabled.value,
           onChanged: _toggleNodeBackground,
@@ -1689,6 +1713,7 @@ class _T3SettingsSectionState extends State<_T3SettingsSection> {
     );
   }
 }
+
 /// A settings section on its own page. Rebuilds with the controller state.
 class _SettingsPage extends StatelessWidget {
   final String title;
@@ -1751,14 +1776,14 @@ class _AgentMeshSheetState extends State<_AgentMeshSheet> {
     }
     await Get.find<SettingsController>().addAgentMeshHost(
         host: AgentMeshHost(
-          id: '',
-          host: host,
-          port: int.tryParse(_portController.text.trim()) ?? 22,
-          user: _userController.text.trim(),
-          password: _passwordController.text.trim().isEmpty
-              ? null
-              : _passwordController.text,
-        ));
+      id: '',
+      host: host,
+      port: int.tryParse(_portController.text.trim()) ?? 22,
+      user: _userController.text.trim(),
+      password: _passwordController.text.trim().isEmpty
+          ? null
+          : _passwordController.text,
+    ));
     _hostController.clear();
     _portController.text = '22';
     _userController.clear();
@@ -1900,5 +1925,377 @@ class _AgentMeshSheetState extends State<_AgentMeshSheet> {
         ],
       );
     });
+  }
+}
+
+// ── Tarkh settings ────────────────────────────────────────────────────────
+
+/// Verbindet die App mit einem Tarkh-(quanta_core-)Server. Das Modell liegt
+/// nur auf dem Host-Gerät; iPad, Android und Desktop nutzen es über diese
+/// Adresse, ohne es erneut herunterzuladen.
+class _TarkhSettingsSection extends StatefulWidget {
+  const _TarkhSettingsSection();
+
+  @override
+  State<_TarkhSettingsSection> createState() => _TarkhSettingsSectionState();
+}
+
+class _TarkhSettingsSectionState extends State<_TarkhSettingsSection> {
+  late final HiveService _hive;
+  late final TextEditingController _url;
+  late final TextEditingController _key;
+  late final TarkhLocalEngineService _local;
+  late final TarkhAppleEngineService _apple;
+  bool get _localSupported =>
+      TarkhLocalEngineService.supported || TarkhAppleEngineService.supported;
+  bool _busy = false;
+  String? _status;
+  String? _error;
+  List<String> _models = const <String>[];
+  List<String> _localModels = const <String>[];
+  String? _selectedModel;
+
+  @override
+  void initState() {
+    super.initState();
+    _hive = Get.find<HiveService>();
+    _local = Get.find<TarkhLocalEngineService>();
+    _apple = TarkhAppleEngineService();
+    _url = TextEditingController(
+      text: _hive.getSetting<String>(AppConstants.keyTarkhServerUrl) ?? '',
+    );
+    _key = TextEditingController(
+      text: _hive.getSetting<String>(AppConstants.keyTarkhServerKey) ?? '',
+    );
+    if (_localSupported) {
+      unawaited(_loadLocalModels());
+    }
+  }
+
+  Future<void> _loadLocalModels() async {
+    final downloads = Get.find<DownloadService>();
+    final models = await downloads.getDownloadedModels();
+    final usable = models.where((name) {
+      final lower = name.toLowerCase();
+      return lower.endsWith('.gguf') || lower.endsWith('.tarkh');
+    }).toList();
+    if (!mounted) return;
+    setState(() {
+      _localModels = usable;
+      _selectedModel ??= usable.isEmpty ? null : usable.first;
+    });
+  }
+
+  Future<void> _startLocal() async {
+    final model = _selectedModel;
+    if (model == null) {
+      showToast('Tarkh', 'Kein Modell ausgewählt.', tone: ToastTone.warning);
+      return;
+    }
+    final path = await Get.find<DownloadService>().modelPath(model);
+    int? port;
+    String reason = '';
+    if (TarkhLocalEngineService.supported) {
+      port = await _local.start(modelPath: path);
+      reason = _local.lastError.value;
+    } else if (TarkhAppleEngineService.supported) {
+      port = await _apple.start(modelPath: path);
+      reason = _apple.lastError.value;
+    }
+    if (!mounted) return;
+    if (port == null) {
+      showToast('Tarkh', reason.isEmpty ? 'Start fehlgeschlagen.' : reason,
+          tone: ToastTone.error);
+      return;
+    }
+    _url.text = 'http://127.0.0.1:$port';
+    await _persist();
+    showToast('Tarkh', 'Lokal gestartet auf Port $port.',
+        tone: ToastTone.success);
+    setState(() {
+      _busy = true;
+      _status = 'Modell wird geladen…';
+      _error = null;
+    });
+    final ready = await _waitUntilReady();
+    if (!mounted) return;
+    setState(() => _busy = false);
+    if (!ready) {
+      setState(() =>
+          _error = 'Der Tarkh-Server antwortet nicht. Siehe Engine-Ausgabe.');
+      showToast('Tarkh', 'Server antwortet nicht – Modell zu groß?',
+          tone: ToastTone.error);
+      return;
+    }
+    await _test();
+  }
+
+  Future<bool> _waitUntilReady(
+      {Duration timeout = const Duration(minutes: 3)}) async {
+    final engine = TarkhEngine();
+    final deadline = DateTime.now().add(timeout);
+    while (DateTime.now().isBefore(deadline)) {
+      final availability = await engine.checkAvailability();
+      if (availability.available) return true;
+      if (!mounted) return false;
+      await Future.delayed(const Duration(seconds: 2));
+    }
+    return false;
+  }
+
+  Future<void> _stopLocal() async {
+    await _local.stop();
+    await _apple.stop();
+    if (!mounted) return;
+    showToast('Tarkh', 'Lokale Engine gestoppt.', tone: ToastTone.success);
+  }
+
+  @override
+  void dispose() {
+    _url.dispose();
+    _key.dispose();
+    super.dispose();
+  }
+
+  Future<void> _persist() async {
+    await _hive.setSetting(AppConstants.keyTarkhServerUrl, _url.text.trim());
+    await _hive.setSetting(AppConstants.keyTarkhServerKey, _key.text.trim());
+    TarkhEngine.settingsRevision.value++;
+  }
+
+  Future<void> _test() async {
+    if (_busy) return;
+    FocusScope.of(context).unfocus();
+    setState(() {
+      _busy = true;
+      _error = null;
+      _status = null;
+      _models = const <String>[];
+    });
+    try {
+      await _persist();
+      final engine = TarkhEngine();
+      Map<String, dynamic> health = const <String, dynamic>{};
+      try {
+        health = await engine.health();
+      } catch (_) {
+        // Ältere quanta_core-Versionen haben kein /health.
+      }
+      final models = await engine.models();
+      if (!mounted) return;
+      final loaded = health['loaded'] == true;
+      final model = '${health['model'] ?? ''}'.trim();
+      setState(() {
+        _models = models;
+        _status = '${loaded ? 'Verbunden' : 'Server erreichbar'}'
+            '${model.isEmpty ? '' : ' · $model'}'
+            ' · ${models.length} Modell(e)';
+      });
+      showToast('Tarkh', 'Server erreichbar.', tone: ToastTone.success);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _error = '$e');
+      showToast('Tarkh', 'Verbindung fehlgeschlagen: $e',
+          tone: ToastTone.error);
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _useInChat(String model) async {
+    await _persist();
+    final settings = Get.find<SettingsController>();
+    final base = _url.text.trim().replaceAll(RegExp(r'/+$'), '');
+    final key = _key.text.trim();
+    await settings.setCustomCloudConfig(
+      name: 'Tarkh',
+      baseUrl: '$base/v1',
+      apiKey: key.isEmpty ? 'tarkh' : key,
+      model: model,
+    );
+    await settings.setCloudProvider('custom');
+    await settings.setCloudModel('custom', model);
+    await settings.setInferenceMode('cloud');
+    if (!mounted) return;
+    showToast('Tarkh', '„$model“ ist jetzt als Chat-Provider aktiv.',
+        tone: ToastTone.success);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final t = AppTokens.of(context);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 14, 16, 6),
+          child: Row(
+            children: [
+              Container(
+                width: 9,
+                height: 9,
+                decoration: BoxDecoration(
+                  color: _error != null
+                      ? t.red
+                      : _status != null
+                          ? t.green
+                          : t.muted,
+                  shape: BoxShape.circle,
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  _status ??
+                      (_error != null ? 'Nicht erreichbar' : 'Nicht getestet'),
+                  style: t.bodyStrong,
+                ),
+              ),
+              PillButton(
+                label: _busy ? 'Testing…' : 'Test',
+                primary: true,
+                onPressed: _busy ? null : _test,
+              ),
+            ],
+          ),
+        ),
+        if (_error != null)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+            child: AppNotice(
+              _error!,
+              icon: Icons.error_outline_rounded,
+              color: t.red,
+            ),
+          ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 10, 16, 16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              AppField(
+                label: 'Server URL',
+                helper: 'Tarkh/quanta_core auf diesem oder einem anderen '
+                    'Gerät, z. B. http://192.168.1.109:8080',
+                child: TextField(
+                  controller: _url,
+                  keyboardType: TextInputType.url,
+                  autocorrect: false,
+                  decoration: appInputDecoration(
+                    context,
+                    hint: TarkhEngine.defaultBaseUrl,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 10),
+              AppField(
+                label: 'API key (optional)',
+                helper: 'Nur nötig, wenn der Tarkh-Server mit '
+                    'LLAMA_API_KEY gestartet wurde.',
+                child: TextField(
+                  controller: _key,
+                  obscureText: true,
+                  autocorrect: false,
+                  decoration: appInputDecoration(context, hint: 'tk-…'),
+                ),
+              ),
+              const SizedBox(height: 14),
+              if (_models.isNotEmpty) ...[
+                Text('Modelle auf diesem Server', style: t.bodyStrong),
+                const SizedBox(height: 6),
+                for (final model in _models)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 6),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Text(model,
+                              style: t.body, overflow: TextOverflow.ellipsis),
+                        ),
+                        const SizedBox(width: 8),
+                        PillButton(
+                          label: 'Im Chat nutzen',
+                          icon: Icons.chat_bubble_outline_rounded,
+                          onPressed: () => _useInChat(model),
+                        ),
+                      ],
+                    ),
+                  ),
+                const SizedBox(height: 4),
+              ],
+              if (_localSupported) ...[
+                const Divider(height: 28),
+                Text(
+                  TarkhLocalEngineService.supported
+                      ? 'Lokal auf diesem Gerät (Android)'
+                      : 'Lokal auf diesem Gerät (iPad/iPhone)',
+                  style: t.bodyStrong,
+                ),
+                const SizedBox(height: 6),
+                if (_localModels.isEmpty)
+                  Text(
+                    'Kein GGUF/.tarkh-Modell heruntergeladen. Lade zuerst ein '
+                    'Modell in der Model-Ansicht.',
+                    style: t.small,
+                  )
+                else
+                  InputDecorator(
+                    decoration: appInputDecoration(context),
+                    child: DropdownButtonHideUnderline(
+                      child: DropdownButton<String>(
+                        isExpanded: true,
+                        value: _selectedModel,
+                        items: [
+                          for (final model in _localModels)
+                            DropdownMenuItem(
+                              value: model,
+                              child:
+                                  Text(model, overflow: TextOverflow.ellipsis),
+                            ),
+                        ],
+                        onChanged: (value) =>
+                            setState(() => _selectedModel = value),
+                      ),
+                    ),
+                  ),
+                const SizedBox(height: 8),
+                Obx(
+                  () => Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          TarkhLocalEngineService.supported
+                              ? (_local.running.value
+                                  ? 'Läuft auf Port ${_local.port.value}'
+                                  : 'Gestoppt')
+                              : (_apple.running.value
+                                  ? 'Läuft auf Port ${_apple.port.value}'
+                                  : 'Gestoppt'),
+                          style: t.small,
+                        ),
+                      ),
+                      PillButton(
+                        label: 'Starten',
+                        primary: true,
+                        onPressed: _localModels.isEmpty ? null : _startLocal,
+                      ),
+                      const SizedBox(width: 8),
+                      PillButton(label: 'Stoppen', onPressed: _stopLocal),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 8),
+              ],
+              Text(
+                'Das Modell bleibt auf dem Host-Gerät. iPad, Android und '
+                'andere Geräte brauchen nur diese Adresse im selben Netzwerk '
+                '– kein zweiter Download.',
+                style: t.small,
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
   }
 }

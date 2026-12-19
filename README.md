@@ -151,6 +151,23 @@ and any OpenAI-compatible client work as well. See
 
 ---
 
+## Tarkh engine (shared local models)
+
+[Tarkh](https://github.com/RubenTorney/tarkh) (`quanta_core`) can serve a
+model once and let every other device use it over the LAN: the host runs the
+engine, iPad and Android connect with the server URL and never download the
+model again. On Android the engine can also run locally inside the app.
+
+- Settings → **Tarkh server**: enter `http://<host>:8080`, test it, and pick
+  one of the server's models for chat.
+- Start the host with `tool/tarkh_server.sh <model.gguf|model.tarkh>` (or
+  `tool/tarkh-server.service`).
+- Android native engine: `tool/build_tarkh_android.sh`, then build the APK.
+
+Details, iPad notes and licensing: [`docs/TARKH.md`](./docs/TARKH.md).
+
+---
+
 ## Supported Platforms
 
 | Platform | Local Inference | Cloud APIs | Notes                           |

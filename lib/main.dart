@@ -38,6 +38,7 @@ import 'services/node_background_service.dart';
 import 'services/shizuku_service.dart';
 import 'services/workspace_service.dart';
 import 'services/runtimes/runtime_manager.dart';
+import 'services/tarkh_local_engine_service.dart';
 import 'services/tps_optimizer_service.dart';
 import 'core/constants.dart';
 
@@ -173,6 +174,7 @@ void main() {
     Get.put(ServerController(), permanent: true);
     Get.put(ModelController());
     Get.put(RuntimeManager.instance);
+    Get.put(TarkhLocalEngineService());
     appLog.info('All services initialized, launching app');
 
     // Auto-configure inference settings based on device RAM
@@ -184,8 +186,8 @@ void main() {
         ClusterService.isSupported) {
       unawaited(Get.find<ClusterService>()
           .startWorker()
-          .then((_) => Get.find<AppLogService>().info(
-              '[Cluster] auto-started worker from PRIVATELM_WORKER=1'))
+          .then((_) => Get.find<AppLogService>()
+              .info('[Cluster] auto-started worker from PRIVATELM_WORKER=1'))
           .catchError((e) => Get.find<AppLogService>()
               .error('[Cluster] auto worker start failed', details: e)));
     }
@@ -199,8 +201,7 @@ void main() {
         final autoLoad = Platform.environment['PRIVATELM_AUTOLOAD'];
         if (autoLoad != null && autoLoad.isNotEmpty) {
           final result = await Get.find<InferenceService>().loadModel(autoLoad);
-          Get.find<AppLogService>().info(
-              '[Mesh] autoload $autoLoad → $result');
+          Get.find<AppLogService>().info('[Mesh] autoload $autoLoad → $result');
         }
       }());
     }
@@ -277,8 +278,7 @@ Future<void> _debugAutoScreenshot() async {
     final renderView = binding.renderViews.first;
     final layer = renderView.debugLayer! as OffsetLayer;
     final dpr = binding.platformDispatcher.views.first.devicePixelRatio;
-    final image =
-        await layer.toImage(renderView.paintBounds, pixelRatio: dpr);
+    final image = await layer.toImage(renderView.paintBounds, pixelRatio: dpr);
     final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
     if (bytes != null) {
       await File(path).writeAsBytes(bytes.buffer.asUint8List(), flush: true);

@@ -13,6 +13,11 @@ class AppConstants {
       'inference_mode'; // 'local', 'cloud', 'system' or 't3code'
   static const String keyT3ServerUrl = 't3_server_url';
   static const String keyT3Token = 't3_token';
+
+  /// Tarkh (quanta_core) OpenAI-kompatibler Server, z. B. auf einem anderen
+  /// Gerät im LAN, damit Modelle nicht überall heruntergeladen werden müssen.
+  static const String keyTarkhServerUrl = 'tarkh_server_url';
+  static const String keyTarkhServerKey = 'tarkh_server_api_key';
   static const String keyT3ThreadId = 't3_thread_id';
   static const String keyT3Sequence = 't3_sequence';
 
