@@ -29,6 +29,12 @@ class TarkhEngine extends RuntimeEngine {
   /// Wird erhöht, wenn die Tarkh-Server-Einstellungen gespeichert wurden,
   /// damit abhängige UI-Bereiche (z. B. die Settings-Zeile) neu bauen.
   static final RxInt settingsRevision = 0.obs;
+
+  /// Das Modell, das zuletzt über Tarkh geladen wurde (für die Modellliste).
+  static final RxString loadedModelName = ''.obs;
+
+  /// Gemessene Geschwindigkeit der letzten Tarkh-Generierung.
+  static final RxDouble lastTokensPerSecond = 0.0.obs;
   static const Duration _generationTimeout = Duration(minutes: 3);
 
   int _bytesSent = 0;
@@ -247,6 +253,7 @@ class TarkhEngine extends RuntimeEngine {
       final seconds = stopwatch.elapsedMilliseconds / 1000.0;
       _lastSpeed =
           seconds > 0 && completionTokens > 0 ? completionTokens / seconds : 0;
+      lastTokensPerSecond.value = _lastSpeed;
       return BenchmarkResult(
         success: true,
         inputTokens: promptTokens,
@@ -262,6 +269,106 @@ class TarkhEngine extends RuntimeEngine {
         error: 'Tarkh-Benchmark fehlgeschlagen: $e',
         latencyMs: stopwatch.elapsedMilliseconds.toDouble(),
       );
+    }
+  }
+
+  /// Chat-Generierung über den Tarkh-Server (OpenAI-kompatibel, SSE).
+  ///
+  /// Das Modell kann auf diesem Gerät oder auf einem anderen Gerät im LAN
+  /// liegen – der Aufrufer merkt keinen Unterschied.
+  Future<String> chat({
+    required String prompt,
+    String systemPrompt = '',
+    List<Map<String, String>> history = const [],
+    int maxTokens = 512,
+    double temperature = 0.7,
+    void Function(String token)? onToken,
+  }) async {
+    if (baseUrl.isEmpty) {
+      throw StateError('Tarkh-Server nicht konfiguriert.');
+    }
+    String? model =
+        _hive?.getSetting<String>(AppConstants.keyTarkhModelId)?.trim();
+    if (model == null || model.isEmpty) {
+      final available = await models();
+      if (available.isNotEmpty) model = available.first;
+    }
+    final messages = <Map<String, String>>[
+      if (systemPrompt.trim().isNotEmpty)
+        {'role': 'system', 'content': systemPrompt},
+      ...history,
+      {'role': 'user', 'content': prompt},
+    ];
+
+    final uri = _uri('/v1/chat/completions');
+    final client = HttpClient()..connectionTimeout = _timeout;
+    final stopwatch = Stopwatch()..start();
+    final buffer = StringBuffer();
+    var tokenCount = 0;
+    _activeConnections++;
+    try {
+      final request = await client.postUrl(uri).timeout(_timeout);
+      request.headers.set(HttpHeaders.acceptHeader, 'text/event-stream');
+      if (apiKey.isNotEmpty) {
+        request.headers.set(HttpHeaders.authorizationHeader, 'Bearer $apiKey');
+      }
+      final payload = utf8.encode(jsonEncode({
+        if (model != null) 'model': model,
+        'messages': messages,
+        'max_tokens': maxTokens,
+        'temperature': temperature,
+        'stream': true,
+      }));
+      request.headers.contentType = ContentType.json;
+      request.contentLength = payload.length;
+      request.add(payload);
+      _bytesSent += payload.length;
+
+      final response = await request.close().timeout(_timeout);
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        final body = await utf8.decoder.bind(response).join();
+        _recordError('HTTP ${response.statusCode}: $body');
+        throw HttpException('HTTP ${response.statusCode}: $body', uri: uri);
+      }
+      final lines = response
+          .transform(utf8.decoder)
+          .transform(const LineSplitter())
+          .timeout(_generationTimeout);
+      await for (final line in lines) {
+        _bytesReceived += line.length;
+        if (!line.startsWith('data:')) continue;
+        final data = line.substring(5).trim();
+        if (data.isEmpty || data == '[DONE]') continue;
+        final decoded = jsonDecode(data);
+        if (decoded is! Map) continue;
+        final error = decoded['error'];
+        if (error != null) {
+          throw StateError('Tarkh: $error');
+        }
+        final choices = decoded['choices'];
+        if (choices is! List || choices.isEmpty) continue;
+        final choice = choices.first;
+        final delta = choice is Map ? choice['delta'] : null;
+        final content = delta is Map ? delta['content'] : null;
+        if (content is String && content.isNotEmpty) {
+          tokenCount++;
+          buffer.write(content);
+          onToken?.call(content);
+        }
+      }
+      _lastActivityAt = DateTime.now();
+      _lastError = null;
+      _lastErrorAt = null;
+      final seconds = stopwatch.elapsedMilliseconds / 1000.0;
+      _lastSpeed = seconds > 0 && tokenCount > 0 ? tokenCount / seconds : 0;
+      lastTokensPerSecond.value = _lastSpeed;
+      return buffer.toString();
+    } catch (e) {
+      _recordError('$e');
+      rethrow;
+    } finally {
+      _activeConnections--;
+      client.close(force: true);
     }
   }
 

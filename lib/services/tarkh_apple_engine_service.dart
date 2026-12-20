@@ -155,6 +155,8 @@ class TarkhAppleEngineService extends GetxService {
   /// Starts the embedded server and returns its loopback port.
   Future<int?> start({
     required String modelPath,
+    String? plePath,
+    String? draftPath,
     int threads = 4,
     int maxCtx = 4096,
   }) async {
@@ -172,7 +174,9 @@ class TarkhAppleEngineService extends GetxService {
       pool.add(cfgMem);
       final cfg = cfgMem.cast<_QuantaEmbeddedConfigC>().ref;
       cfg.modelPath = bindings.allocUtf8(modelPath, pool);
-      cfg.draftPath = nullptr;
+      cfg.draftPath = draftPath == null || draftPath.isEmpty
+          ? nullptr
+          : bindings.allocUtf8(draftPath, pool);
       cfg.codecSpec = bindings.allocUtf8('full', pool);
       cfg.alias = bindings.allocUtf8('privatelm-tarkh', pool);
       cfg.apiKey = nullptr;
@@ -186,7 +190,9 @@ class TarkhAppleEngineService extends GetxService {
       cfg.kvK8v4 = 1;
       cfg.specTree = 1;
       cfg.hotHeadTau = 2.5;
-      cfg.plePath = nullptr;
+      cfg.plePath = plePath == null || plePath.isEmpty
+          ? nullptr
+          : bindings.allocUtf8(plePath, pool);
       cfg.hotHeadPath = nullptr;
       cfg.df2Vocab = 0;
       cfg.moeSpecBudget = 0;

@@ -23,6 +23,8 @@ class TarkhLocalEngineService extends GetxService {
   /// Starts quanta_core with [modelPath] and returns the actual port.
   Future<int?> start({
     required String modelPath,
+    String? plePath,
+    String? draftPath,
     int preferredPort = 8080,
     int threads = 4,
   }) async {
@@ -30,6 +32,8 @@ class TarkhLocalEngineService extends GetxService {
     try {
       final result = await _channel.invokeMapMethod<String, dynamic>('start', {
         'modelPath': modelPath,
+        'plePath': plePath,
+        'draftPath': draftPath,
         'port': preferredPort,
         'threads': threads,
       });

@@ -33,15 +33,30 @@ void main() {
             ],
           }));
         case '/v1/chat/completions':
-          await utf8.decoder.bind(req).join();
-          response.write(jsonEncode({
-            'choices': [
-              {
-                'message': {'role': 'assistant', 'content': 'Hallo!'},
-              },
-            ],
-            'usage': {'prompt_tokens': 3, 'completion_tokens': 8},
-          }));
+          final body = jsonDecode(await utf8.decoder.bind(req).join()) as Map;
+          if (body['stream'] == true) {
+            response.headers.contentType =
+                ContentType.parse('text/event-stream');
+            for (final piece in ['Hal', 'lo', '!']) {
+              response.write('data: ${jsonEncode({
+                    'choices': [
+                      {
+                        'delta': {'content': piece},
+                      },
+                    ],
+                  })}\n\n');
+            }
+            response.write('data: [DONE]\n\n');
+          } else {
+            response.write(jsonEncode({
+              'choices': [
+                {
+                  'message': {'role': 'assistant', 'content': 'Hallo!'},
+                },
+              ],
+              'usage': {'prompt_tokens': 3, 'completion_tokens': 8},
+            }));
+          }
         default:
           response.statusCode = 404;
           response.write(jsonEncode({'error': 'not found'}));
@@ -79,6 +94,19 @@ void main() {
     expect(result.outputTokens, 8);
     expect(result.tokensPerSecond, greaterThan(0));
     expect(requests, contains('POST /v1/chat/completions'));
+  });
+
+  test('chat streams SSE tokens', () async {
+    final engine = TarkhEngine(baseUrl: baseUrl);
+    final tokens = <String>[];
+    final reply = await engine.chat(
+      prompt: 'Hallo',
+      systemPrompt: 'Sei kurz.',
+      maxTokens: 8,
+      onToken: tokens.add,
+    );
+    expect(reply, 'Hallo!');
+    expect(tokens, ['Hal', 'lo', '!']);
   });
 
   test('unreachable server is unavailable and reported as crashed host',

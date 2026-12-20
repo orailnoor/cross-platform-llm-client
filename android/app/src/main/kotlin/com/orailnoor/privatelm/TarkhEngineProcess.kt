@@ -29,6 +29,8 @@ internal object TarkhEngineProcess {
     fun start(
         context: Context,
         modelPath: String?,
+        plePath: String?,
+        draftPath: String?,
         requestedPort: Int,
         threads: Int,
     ): Map<String, Any?> {
@@ -40,7 +42,7 @@ internal object TarkhEngineProcess {
         val libDir = File(context.applicationInfo.nativeLibraryDir)
         val binary = engineBinary(libDir)
         val actualPort = freePort(requestedPort)
-        val command = listOf(
+        val command = mutableListOf(
             binary.absolutePath,
             "--model", model.absolutePath,
             "--server",
@@ -48,6 +50,17 @@ internal object TarkhEngineProcess {
             "--port", actualPort.toString(),
             "--threads", threads.toString(),
         )
+        if (!plePath.isNullOrBlank() && File(plePath).isFile) {
+            command += listOf("--ple-file", plePath)
+        }
+        if (!draftPath.isNullOrBlank() && File(draftPath).isFile) {
+            val flag = if (File(draftPath).name.lowercase().contains("eagle3")) {
+                "--eagle3"
+            } else {
+                "--dflash2"
+            }
+            command += listOf(flag, draftPath)
+        }
         val builder = ProcessBuilder(command)
             .directory(context.filesDir)
             .redirectErrorStream(true)

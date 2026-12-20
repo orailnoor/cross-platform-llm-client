@@ -31,17 +31,43 @@ Auf Android kann der Server direkt in der App gestartet werden
 
 ## 2. PrivateLM verbinden (Client-Geräte)
 
-1. Einstellungen → **Tarkh server**.
-2. Adresse des Hosts eintragen, z. B. `http://192.168.1.109:8080`.
-3. **Test** drückt: Die App liest `/health` und `/v1/models`.
-4. Bei einem Modell auf **Im Chat nutzen** drücken: Das Modell wird als
-   Custom-OpenAI-Provider eingetragen und der Chat-Modus auf Cloud
-   (OpenAI-kompatibel) gestellt.
+1. Einstellungen → **Tarkh server**. Die App sucht beim Öffnen automatisch
+   im lokalen Netz nach Tarkh-Servern (Port `8080`).
+2. Gefundene Server erscheinen mit Adresse und Modellname; **Übernehmen**
+   trägt die Adresse ein. Bei genau einem Fund passiert das automatisch.
+3. Nur noch den **API-Key** eingeben, falls der Server mit
+   `LLAMA_API_KEY` gestartet wurde.
+4. **Test** drückt: Die App liest `/health` und `/v1/models`.
+5. Bei einem Modell auf **Im Chat nutzen** drücken: Der Chat-Modus
+   wechselt auf **Tarkh**.
 
 Die Modellliste kommt vom Server. Auf iPad oder Android muss die
-Modelldatei dafür nicht vorhanden sein.
+Modelldatei dafür nicht vorhanden sein. Alternativ lässt sich Tarkh in
+Einstellungen → **Inference mode** direkt auswählen.
 
-## 3. Native Builds
+## 3. Modelle laden (normale Modell-UI)
+
+`.tarkh`-Modelle erscheinen wie jedes andere Modell in der Model-Ansicht
+(Modelle, die auf dem Gerät liegen) und werden über denselben Load-Button
+geladen. Die App erkennt `.tarkh`, startet die Tarkh-Engine (lokal auf
+Android/iPad oder über den konfigurierten Server) und schaltet den Chat auf
+Tarkh um.
+
+Zugehörige Dateien werden automatisch neben dem Modell gesucht:
+
+| Datei | Zweck |
+| --- | --- |
+| `*.tarkh` | Hauptmodell |
+| `*ple*.tarkh` | PLE-Tabelle (Qwen4) |
+| `*dflash2*.pack` | DFLASH-2-Drafter (Speed) |
+| `*eagle3*.pack/.bin` | EAGLE-3-Drafter (Speed) |
+
+Für die beste Geschwindigkeit die **für quanta_core angepassten
+`.tarkh`-Modelle** verwenden (z. B. aus der Tarkh-App unter
+`Android/media/dev.quanta.quanta_app/models`), nicht beliebige GGUF-Dateien:
+quanta_core liest GGUF nur für unterstützte Architekturen.
+
+## 4. Native Builds
 
 ### Android
 

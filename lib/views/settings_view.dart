@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show File;
 
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
@@ -22,7 +23,9 @@ import '../services/shizuku_service.dart';
 import '../models/agent_mesh_host.dart';
 import '../services/t3_agent_service.dart';
 import '../services/runtimes/engines/tarkh_engine.dart';
+import '../services/tarkh_discovery_service.dart';
 import '../services/tarkh_local_engine_service.dart';
+import '../services/tarkh_model_files.dart';
 import '../services/tarkh_apple_engine_service.dart';
 import '../services/download_service.dart';
 import 'cluster_view.dart';
@@ -291,6 +294,13 @@ class SettingsView extends GetView<SettingsController> {
             onTap: () => controller.setInferenceMode('local'),
           ),
           AppRow(
+            icon: Icons.hub_rounded,
+            title: 'Tarkh',
+            subtitle: _tarkhInferenceSubtitle(),
+            selected: controller.inferenceMode.value == 'tarkh',
+            onTap: () => controller.setInferenceMode('tarkh'),
+          ),
+          AppRow(
             icon: Icons.cloud_outlined,
             title: 'Cloud API',
             subtitle: providerLabel(controller),
@@ -337,6 +347,15 @@ class SettingsView extends GetView<SettingsController> {
     return mesh.status.value == 'connecting'
         ? 'Connecting…'
         : 'No host connected';
+  }
+
+  String _tarkhInferenceSubtitle() {
+    final loaded = TarkhEngine.loadedModelName.value;
+    if (loaded.isNotEmpty) return 'Loaded · $loaded';
+    final hive = Get.find<HiveService>();
+    final url =
+        (hive.getSetting<String>(AppConstants.keyTarkhServerUrl) ?? '').trim();
+    return url.isEmpty ? 'No server configured' : url;
   }
 
   String _systemAiSubtitle() {
@@ -1954,6 +1973,8 @@ class _TarkhSettingsSectionState extends State<_TarkhSettingsSection> {
   List<String> _models = const <String>[];
   List<String> _localModels = const <String>[];
   String? _selectedModel;
+  List<TarkhPeer> _peers = const <TarkhPeer>[];
+  bool _scanning = false;
 
   @override
   void initState() {
@@ -1970,6 +1991,9 @@ class _TarkhSettingsSectionState extends State<_TarkhSettingsSection> {
     if (_localSupported) {
       unawaited(_loadLocalModels());
     }
+    // Tarkh-Server im Netz automatisch suchen, ohne eine konfigurierte
+    // Adresse zu überschreiben.
+    WidgetsBinding.instance.addPostFrameCallback((_) => _scan(silent: true));
   }
 
   Future<void> _loadLocalModels() async {
@@ -1979,11 +2003,56 @@ class _TarkhSettingsSectionState extends State<_TarkhSettingsSection> {
       final lower = name.toLowerCase();
       return lower.endsWith('.gguf') || lower.endsWith('.tarkh');
     }).toList();
+    // Tarkh-nativ zuerst: .tarkh läuft auf quanta_core am schnellsten.
+    usable.sort((a, b) {
+      final aNative = a.toLowerCase().endsWith('.tarkh') ? 0 : 1;
+      final bNative = b.toLowerCase().endsWith('.tarkh') ? 0 : 1;
+      if (aNative != bNative) return aNative.compareTo(bNative);
+      return a.compareTo(b);
+    });
     if (!mounted) return;
     setState(() {
       _localModels = usable;
       _selectedModel ??= usable.isEmpty ? null : usable.first;
     });
+  }
+
+  Future<void> _scan({bool silent = false}) async {
+    if (_scanning) return;
+    setState(() => _scanning = true);
+    try {
+      final peers = await TarkhDiscoveryService().scan();
+      if (!mounted) return;
+      setState(() => _peers = peers);
+      if (_url.text.trim().isEmpty && peers.length == 1) {
+        _url.text = peers.first.url;
+        await _persist();
+      }
+      if (!silent) {
+        showToast(
+          'Tarkh',
+          peers.isEmpty
+              ? 'Kein Tarkh-Server im Netz gefunden.'
+              : '${peers.length} Tarkh-Server gefunden.',
+          tone: peers.isEmpty ? ToastTone.warning : ToastTone.success,
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _scanning = false);
+    }
+  }
+
+  Future<TarkhModelFiles> _tarkhFilesFor(String modelPath) async {
+    final siblings = <String>[];
+    try {
+      for (final entity in File(modelPath).parent.listSync()) {
+        if (entity is File) siblings.add(entity.path);
+      }
+    } catch (_) {
+      // Ohne Verzeichnis-Listing bleibt nur das Hauptmodell.
+    }
+    return TarkhModelFiles.resolve(
+        modelPath: modelPath, siblingPaths: siblings);
   }
 
   Future<void> _startLocal() async {
@@ -1993,13 +2062,22 @@ class _TarkhSettingsSectionState extends State<_TarkhSettingsSection> {
       return;
     }
     final path = await Get.find<DownloadService>().modelPath(model);
+    final files = await _tarkhFilesFor(path);
     int? port;
     String reason = '';
     if (TarkhLocalEngineService.supported) {
-      port = await _local.start(modelPath: path);
+      port = await _local.start(
+        modelPath: path,
+        plePath: files.plePath,
+        draftPath: files.draftPath,
+      );
       reason = _local.lastError.value;
     } else if (TarkhAppleEngineService.supported) {
-      port = await _apple.start(modelPath: path);
+      port = await _apple.start(
+        modelPath: path,
+        plePath: files.plePath,
+        draftPath: files.draftPath,
+      );
       reason = _apple.lastError.value;
     }
     if (!mounted) return;
@@ -2105,19 +2183,10 @@ class _TarkhSettingsSectionState extends State<_TarkhSettingsSection> {
   Future<void> _useInChat(String model) async {
     await _persist();
     final settings = Get.find<SettingsController>();
-    final base = _url.text.trim().replaceAll(RegExp(r'/+$'), '');
-    final key = _key.text.trim();
-    await settings.setCustomCloudConfig(
-      name: 'Tarkh',
-      baseUrl: '$base/v1',
-      apiKey: key.isEmpty ? 'tarkh' : key,
-      model: model,
-    );
-    await settings.setCloudProvider('custom');
-    await settings.setCloudModel('custom', model);
-    await settings.setInferenceMode('cloud');
+    await _hive.setSetting(AppConstants.keyTarkhModelId, model);
+    await settings.setInferenceMode('tarkh');
     if (!mounted) return;
-    showToast('Tarkh', '„$model“ ist jetzt als Chat-Provider aktiv.',
+    showToast('Tarkh', '„$model“ ist jetzt als Chat-Modell aktiv.',
         tone: ToastTone.success);
   }
 
@@ -2187,6 +2256,53 @@ class _TarkhSettingsSectionState extends State<_TarkhSettingsSection> {
                   ),
                 ),
               ),
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      _scanning
+                          ? 'Suche Tarkh-Server im Netzwerk…'
+                          : _peers.isEmpty
+                              ? 'Keine Tarkh-Server gefunden. Gleiches WLAN?'
+                              : '${_peers.length} Tarkh-Server gefunden',
+                      style: t.small,
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  PillButton(
+                    label: _scanning ? 'Suche…' : 'Netzwerk suchen',
+                    icon: Icons.wifi_find_rounded,
+                    onPressed: _scanning ? null : () => _scan(),
+                  ),
+                ],
+              ),
+              for (final peer in _peers)
+                Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          '${peer.url}'
+                          '${peer.model.isEmpty ? '' : ' · ${peer.model}'}'
+                          '${peer.loaded ? '' : ' · nicht geladen'}',
+                          style: t.small,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      PillButton(
+                        label: 'Übernehmen',
+                        onPressed: () async {
+                          _url.text = peer.url;
+                          await _persist();
+                          if (mounted) setState(() {});
+                        },
+                      ),
+                    ],
+                  ),
+                ),
               const SizedBox(height: 10),
               AppField(
                 label: 'API key (optional)',

@@ -18,6 +18,7 @@ class AppConstants {
   /// Gerät im LAN, damit Modelle nicht überall heruntergeladen werden müssen.
   static const String keyTarkhServerUrl = 'tarkh_server_url';
   static const String keyTarkhServerKey = 'tarkh_server_api_key';
+  static const String keyTarkhModelId = 'tarkh_model_id';
   static const String keyT3ThreadId = 't3_thread_id';
   static const String keyT3Sequence = 't3_sequence';
 

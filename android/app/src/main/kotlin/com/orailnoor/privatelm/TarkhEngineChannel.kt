@@ -36,6 +36,8 @@ class TarkhEngineChannel(
                         TarkhEngineProcess.start(
                             context,
                             call.argument<String>("modelPath"),
+                            call.argument<String>("plePath"),
+                            call.argument<String>("draftPath"),
                             call.argument<Int>("port") ?: 8080,
                             call.argument<Int>("threads") ?: defaultThreads(),
                         ),
