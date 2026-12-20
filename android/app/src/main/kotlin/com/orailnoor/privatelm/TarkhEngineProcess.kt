@@ -117,24 +117,13 @@ internal object TarkhEngineProcess {
     }
 
     private fun engineBinary(libDir: File): File {
-        val names = if (supportsI8mm()) {
-            listOf("libquanta_core_i8mm.so", "libquanta_core.so")
-        } else {
-            listOf("libquanta_core.so")
-        }
-        return names.map { File(libDir, it) }.firstOrNull { it.canExecute() }
+        // Portable ARMv8.2 build first: the i8mm variant crashed with
+        // SIGSEGV on a Pixel 8 Pro (Tensor G3).
+        return listOf("libquanta_core.so", "libquanta_core_i8mm.so")
+            .map { File(libDir, it) }
+            .firstOrNull { it.canExecute() }
             ?: error("quanta_core ist nicht installiert (tool/build_tarkh_android.sh).")
     }
-
-    private fun supportsI8mm(): Boolean = runCatching {
-        File("/proc/cpuinfo").useLines { lines ->
-            val features = lines
-                .firstOrNull { it.substringBefore(':').trim() == "Features" }
-                ?.substringAfter(':')?.trim()?.split(Regex("\\s+"))?.toSet()
-                ?: return@useLines false
-            features.containsAll(setOf("i8mm", "asimddp", "asimdhp"))
-        }
-    }.getOrDefault(false)
 
     private fun freePort(preferred: Int): Int {
         for (candidate in preferred..(preferred + 10)) {

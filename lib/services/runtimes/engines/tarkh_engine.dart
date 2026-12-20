@@ -389,6 +389,9 @@ class TarkhEngine extends RuntimeEngine {
       final seconds = stopwatch.elapsedMilliseconds / 1000.0;
       _lastSpeed = seconds > 0 && tokenCount > 0 ? tokenCount / seconds : 0;
       lastTokensPerSecond.value = _lastSpeed;
+      if (buffer.isEmpty) {
+        throw StateError('Tarkh hat keine Antwort geliefert.');
+      }
       return buffer.toString();
     } catch (e) {
       _recordError('$e');

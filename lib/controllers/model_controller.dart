@@ -936,13 +936,42 @@ class ModelController extends GetxController {
     }
 
     // Auf den Server warten: quanta_core lädt das Modell, bevor es lauscht.
+    var ready = false;
     for (var attempt = 0; attempt < 180; attempt++) {
       final availability = await engine.checkAvailability();
-      if (availability.available) break;
+      if (availability.available) {
+        ready = true;
+        break;
+      }
       if (attempt == 3 && await _ensureTarkhApiKey(availability.reason)) {
         continue;
       }
+      if (port != null &&
+          TarkhLocalEngineService.supported &&
+          attempt > 1 &&
+          attempt % 3 == 0) {
+        final local = Get.find<TarkhLocalEngineService>();
+        await local.refresh();
+        if (!local.running.value) {
+          final tail = _engineOutputTail(local.lastOutput.value);
+          showToast(
+            'Tarkh',
+            tail.isEmpty
+                ? 'Die Tarkh-Engine wurde beendet, bevor das Modell bereit war.'
+                : 'Tarkh-Engine beendet: $tail',
+            tone: ToastTone.error,
+            duration: const Duration(seconds: 8),
+          );
+          return;
+        }
+      }
       await Future.delayed(const Duration(seconds: 1));
+    }
+    if (!ready) {
+      showToast(
+          'Tarkh', 'Der Tarkh-Server ist nicht rechtzeitig bereit geworden.',
+          tone: ToastTone.error, duration: const Duration(seconds: 6));
+      return;
     }
     var modelId =
         filename.replaceAll(RegExp(r'\.tarkh$', caseSensitive: false), '');
@@ -960,6 +989,17 @@ class ModelController extends GetxController {
       '$filename läuft über Tarkh · ${engine.baseUrl}',
       tone: ToastTone.success,
     );
+  }
+
+  String _engineOutputTail(String output) {
+    final lines = output
+        .split('\n')
+        .map((line) => line.trim())
+        .where((line) => line.isNotEmpty)
+        .toList();
+    final tail = lines.length <= 3 ? lines : lines.sublist(lines.length - 3);
+    final text = tail.join(' · ');
+    return text.length <= 400 ? text : text.substring(text.length - 400);
   }
 
   /// Fragt den API-Key nur nach, wenn der Server ihn wirklich verlangt.

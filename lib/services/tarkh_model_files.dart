@@ -23,11 +23,18 @@ class TarkhModelFiles {
     required Iterable<String> siblingPaths,
   }) {
     final normalizedModel = _normalize(modelPath);
+    final family = _family(modelPath);
     String? ple;
     String? dflash2;
     String? eagle3;
     for (final sibling in siblingPaths) {
       if (_normalize(sibling) == normalizedModel) continue;
+      // Begleitdateien müssen zur selben Modellfamilie gehören – ein
+      // Qwen4-Modell darf z. B. nie den Inkling-Drafter bekommen.
+      final siblingFamily = _family(sibling);
+      if (family != null && siblingFamily != null && family != siblingFamily) {
+        continue;
+      }
       final lower = _basename(sibling).toLowerCase();
       if (ple == null && lower.endsWith('.tarkh') && lower.contains('ple')) {
         ple = sibling;
@@ -46,6 +53,24 @@ class TarkhModelFiles {
       plePath: ple,
       draftPath: dflash2 ?? eagle3,
     );
+  }
+
+  /// Modellfamilie aus dem Dateinamen (qwen4, inkling, minicpm5, nanbeige).
+  static String? _family(String path) {
+    final lower = _basename(path).toLowerCase();
+    if (lower.contains('qwen4') ||
+        lower.contains('qwen-4') ||
+        lower.contains('qwen_4')) {
+      return 'qwen4';
+    }
+    if (lower.contains('minicpm5') ||
+        lower.contains('minicpm-5') ||
+        lower.contains('minicpm_5')) {
+      return 'minicpm5';
+    }
+    if (lower.contains('inkling')) return 'inkling';
+    if (lower.contains('nanbeige')) return 'nanbeige';
+    return null;
   }
 
   static String _normalize(String path) =>

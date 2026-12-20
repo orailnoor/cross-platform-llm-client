@@ -31,6 +31,18 @@ void main() {
     expect(files.draftPath, '/models/minicpm5-eagle3.bin');
   });
 
+  test('never attaches a drafter from another model family', () {
+    final files = TarkhModelFiles.resolve(
+      modelPath: '/models/Qwen4-35B-A3B-Tarkh-v2-M.tarkh',
+      siblingPaths: const [
+        '/models/Qwen4-35B-A3B-Tarkh-v2-M.tarkh',
+        '/models/inkling2-mini-dflash2-tarkh-v2.pack',
+        '/models/qwen4-35b-dflash2-tarkh-v2.5.pack',
+      ],
+    );
+    expect(files.draftPath, '/models/qwen4-35b-dflash2-tarkh-v2.5.pack');
+  });
+
   test('never picks the main model or unrelated files as companions', () {
     final files = TarkhModelFiles.resolve(
       modelPath: '/models/Inkling-2-Mini-Tarkh-v2.tarkh',
