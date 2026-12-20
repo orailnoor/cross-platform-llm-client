@@ -227,7 +227,11 @@ class ModelView extends GetView<ModelController> {
       final String name;
       final String meta;
       final IconData icon;
-      if (localImage.isModelLoaded.value) {
+      if (TarkhEngine.loadedModelName.value.isNotEmpty) {
+        name = TarkhEngine.loadedModelName.value;
+        meta = 'Loaded · Tarkh engine';
+        icon = Icons.hub_rounded;
+      } else if (localImage.isModelLoaded.value) {
         name = localImage.loadedModelName.value;
         meta =
             'Loaded · Image generation · ${localImage.isUsingGpu.value ? 'GPU accelerated' : 'CPU'}';

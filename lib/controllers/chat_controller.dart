@@ -502,6 +502,9 @@ class ChatController extends GetxController {
           ? inf.contextTokensTotal.value
           : s.contextSize.value;
       if (ctx > 0) limit = (ctx * 2).clamp(2000, 12000).toInt();
+    } else if (s.inferenceMode.value == 'tarkh') {
+      // quanta_core läuft standardmäßig mit 2048 Kontext.
+      limit = 6000;
     }
     if (content.length <= limit) return content;
     return '${content.substring(0, limit)}\n\n[File truncated to fit the model\'s context window]';

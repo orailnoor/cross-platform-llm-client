@@ -49,9 +49,14 @@ Einstellungen → **Inference mode** direkt auswählen.
 
 `.tarkh`-Modelle erscheinen wie jedes andere Modell in der Model-Ansicht
 (Modelle, die auf dem Gerät liegen) und werden über denselben Load-Button
-geladen. Die App erkennt `.tarkh`, startet die Tarkh-Engine (lokal auf
-Android/iPad oder über den konfigurierten Server) und schaltet den Chat auf
-Tarkh um.
+geladen. Beim Laden fragt die App, welche Engine laufen soll:
+
+- **llama.cpp** – GGUF on-device
+- **Tarkh (dieses Gerät)** – quanta_core lokal (Android/iPad)
+- **Tarkh (Server)** – quanta_core auf einem anderen Gerät im LAN
+
+Nach der Wahl schaltet der Chat automatisch auf Tarkh um; das aktive
+Tarkh-Modell erscheint oben in der Modell-Ansicht.
 
 Zugehörige Dateien werden automatisch neben dem Modell gesucht:
 

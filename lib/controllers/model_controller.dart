@@ -317,6 +317,9 @@ class ModelController extends GetxController {
     // GGUF vision projectors ride along with their model; never list or
     // load them as models of their own.
     if (lower.endsWith('.gguf') && lower.contains('mmproj')) return true;
+    // Tarkh companion files (PLE table, drafters) ride along with their model.
+    if (lower.endsWith('.tarkh') && lower.contains('ple')) return true;
+    if (lower.endsWith('.pack') || lower.endsWith('.bin')) return true;
     return lower == 'taesd.safetensors' ||
         lower.startsWith('taesd-') ||
         lower.startsWith('taesd_') ||
@@ -651,8 +654,22 @@ class ModelController extends GetxController {
       );
       return;
     }
-    if (filename.toLowerCase().endsWith('.tarkh')) {
-      await _loadTarkhModel(filename, path);
+    final isTarkhFile = filename.toLowerCase().endsWith('.tarkh');
+    final engineChoice = await _chooseEngineFor(filename, path);
+    if (engineChoice == 'tarkh-local' || engineChoice == 'tarkh-server') {
+      await _loadTarkhModel(
+        filename,
+        path,
+        useLocal: engineChoice == 'tarkh-local',
+      );
+      return;
+    }
+    if (isTarkhFile) {
+      showToast(
+        'Tarkh',
+        'Keine Tarkh-Engine verfügbar. Einstellungen → Tarkh server.',
+        tone: ToastTone.warning,
+      );
       return;
     }
     // Ein anderes Modell braucht den RAM der Tarkh-Engine.
@@ -823,9 +840,93 @@ class ModelController extends GetxController {
     }
   }
 
+  /// Fragt, mit welcher Engine das Modell laufen soll, wenn es mehr als eine
+  /// Möglichkeit gibt. Gibt die Engine-ID zurück (llama, litert, tarkh-local,
+  /// tarkh-server) oder null, wenn keine Engine passt.
+  Future<String?> _chooseEngineFor(String filename, String path) async {
+    final lower = filename.toLowerCase();
+    final isLiteRt = lower.endsWith('.litertlm');
+    final isImage = lower.endsWith('.safetensors');
+    final isTarkhFile = lower.endsWith('.tarkh');
+    final tarkhServer =
+        (_hive.getSetting<String>(AppConstants.keyTarkhServerUrl) ?? '').trim();
+    final canTarkhLocal =
+        TarkhLocalEngineService.supported || TarkhAppleEngineService.supported;
+
+    final options = <({String id, String title, String subtitle})>[];
+    if (isLiteRt) {
+      options.add((
+        id: 'litert',
+        title: 'LiteRT-LM',
+        subtitle: 'Android on-device engine',
+      ));
+    } else if (isImage) {
+      // Bildmodelle laufen immer über sd.cpp.
+    } else {
+      options.add((
+        id: 'llama',
+        title: 'llama.cpp',
+        subtitle: 'GGUF on-device engine',
+      ));
+      if (canTarkhLocal) {
+        options.add((
+          id: 'tarkh-local',
+          title: 'Tarkh (dieses Gerät)',
+          subtitle: isTarkhFile
+              ? 'quanta_core · .tarkh nativ · schnell'
+              : 'quanta_core · GGUF nur für unterstützte Architekturen',
+        ));
+      }
+      if (tarkhServer.isNotEmpty) {
+        options.add((
+          id: 'tarkh-server',
+          title: 'Tarkh (Server)',
+          subtitle: tarkhServer,
+        ));
+      }
+    }
+
+    if (options.length <= 1) {
+      return options.isEmpty ? null : options.first.id;
+    }
+    final context = Get.context;
+    if (context == null) return options.first.id;
+    return showAppSheet<String>(
+      context,
+      title: 'Engine wählen',
+      subtitle: filename,
+      builder: (ctx) => Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          for (final option in options)
+            ListTile(
+              leading: Icon(
+                option.id == 'tarkh-local' || option.id == 'tarkh-server'
+                    ? Icons.hub_rounded
+                    : option.id == 'litert'
+                        ? Icons.memory_rounded
+                        : Icons.terminal_rounded,
+              ),
+              title: Text(option.title),
+              subtitle: Text(option.subtitle),
+              onTap: () => Navigator.of(ctx).pop(option.id),
+            ),
+          const SizedBox(height: 8),
+        ],
+      ),
+    );
+  }
+
   /// Lädt ein `.tarkh`-Modell über die Tarkh-Engine (lokal auf Android/iPad
   /// oder über einen Tarkh-Server im Netzwerk) statt über llama.cpp.
-  Future<void> _loadTarkhModel(String filename, String path) async {
+  Future<void> _loadTarkhModel(
+    String filename,
+    String path, {
+    bool useLocal = true,
+  }) async {
+    // Es kann immer nur eine Engine das Modell halten.
+    await _inference.unloadModel();
+    await _localImage.unloadModel();
     final siblings = <String>[];
     try {
       for (final entity in File(path).parent.listSync()) {
@@ -839,7 +940,7 @@ class ModelController extends GetxController {
 
     int? port;
     String? startError;
-    if (TarkhLocalEngineService.supported) {
+    if (useLocal && TarkhLocalEngineService.supported) {
       final local = Get.find<TarkhLocalEngineService>();
       port = await local.start(
         modelPath: path,
@@ -847,7 +948,7 @@ class ModelController extends GetxController {
         draftPath: resolved.draftPath,
       );
       startError = local.lastError.value;
-    } else if (TarkhAppleEngineService.supported) {
+    } else if (useLocal && TarkhAppleEngineService.supported) {
       final apple = TarkhAppleEngineService();
       port = await apple.start(
         modelPath: path,

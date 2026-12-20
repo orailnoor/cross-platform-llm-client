@@ -81,6 +81,7 @@ class SettingsView extends GetView<SettingsController> {
                 title: 'Inference mode',
                 value: switch (controller.inferenceMode.value) {
                   'local' => 'Local',
+                  'tarkh' => 'Tarkh',
                   't3code' => 'T3 Code',
                   'agentmesh' => 'Agent Mesh',
                   'system' => 'System AI',
