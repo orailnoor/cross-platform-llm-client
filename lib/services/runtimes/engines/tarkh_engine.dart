@@ -5,6 +5,7 @@ import 'package:get/get.dart';
 
 import '../../../core/constants.dart';
 import '../../hive_service.dart';
+import '../../tarkh_discovery_service.dart';
 import '../runtime_engine.dart';
 
 /// Runtime-Engine für einen Tarkh-Server (`quanta_core --server`).
@@ -156,6 +157,29 @@ class TarkhEngine extends RuntimeEngine {
   /// `/health` des Tarkh-Servers (Status, Modell, geladene Worker).
   Future<Map<String, dynamic>> health() => _request('GET', '/health');
 
+  /// Stellt sicher, dass ein Tarkh-Server bekannt ist: erst die gespeicherte
+  /// Adresse, sonst automatische Suche im lokalen Netz. Gibt die Basis-URL
+  /// zurück oder null, wenn kein Server erreichbar ist.
+  Future<String?> ensureServer() async {
+    final current = baseUrl;
+    if (current.isNotEmpty) {
+      try {
+        await health();
+        return current;
+      } catch (e) {
+        // Antwortet der Server überhaupt? Dann Adresse behalten (z. B. 401,
+        // damit der API-Key nachgefragt werden kann).
+        if ('$e'.contains('HTTP ')) return current;
+      }
+    }
+    final peers = await TarkhDiscoveryService().scan();
+    if (peers.isEmpty) return null;
+    final url = peers.first.url;
+    await _hive?.setSetting(AppConstants.keyTarkhServerUrl, url);
+    settingsRevision.value++;
+    return url;
+  }
+
   /// Alle Modelle, die der Tarkh-Host anbietet, inkl. solcher, die auf diesem
   /// Gerät gar nicht heruntergeladen sind.
   Future<List<String>> models() async {
@@ -285,7 +309,10 @@ class TarkhEngine extends RuntimeEngine {
     void Function(String token)? onToken,
   }) async {
     if (baseUrl.isEmpty) {
-      throw StateError('Tarkh-Server nicht konfiguriert.');
+      final server = await ensureServer();
+      if (server == null) {
+        throw StateError('Kein Tarkh-Server im Netzwerk gefunden.');
+      }
     }
     String? model =
         _hive?.getSetting<String>(AppConstants.keyTarkhModelId)?.trim();

@@ -29,21 +29,21 @@ systemd-Dienst: `tool/tarkh-server.service` anpassen und installieren.
 Auf Android kann der Server direkt in der App gestartet werden
 (Einstellungen → Tarkh server → „Lokal auf diesem Gerät“).
 
-## 2. PrivateLM verbinden (Client-Geräte)
+## 2. Verbindung (läuft unter der Haube)
 
-1. Einstellungen → **Tarkh server**. Die App sucht beim Öffnen automatisch
-   im lokalen Netz nach Tarkh-Servern (Port `8080`).
-2. Gefundene Server erscheinen mit Adresse und Modellname; **Übernehmen**
-   trägt die Adresse ein. Bei genau einem Fund passiert das automatisch.
-3. Nur noch den **API-Key** eingeben, falls der Server mit
-   `LLAMA_API_KEY` gestartet wurde.
-4. **Test** drückt: Die App liest `/health` und `/v1/models`.
-5. Bei einem Modell auf **Im Chat nutzen** drücken: Der Chat-Modus
-   wechselt auf **Tarkh**.
+Es gibt keine manuelle Server-Konfiguration mehr. Beim Laden eines
+Tarkh-Modells startet die App die Engine selbst:
 
-Die Modellliste kommt vom Server. Auf iPad oder Android muss die
-Modelldatei dafür nicht vorhanden sein. Alternativ lässt sich Tarkh in
-Einstellungen → **Inference mode** direkt auswählen.
+1. Läuft Tarkh auf dem Gerät (Android/iPad), wird die Modelldatei lokal über
+   `quanta_core` geladen.
+2. Sonst sucht die App automatisch im lokalen Netz nach einem Tarkh-Server
+   (Port `8080`, `/health`) und merkt sich die Adresse.
+3. Einen **API-Key** fragt sie nur dann ab, wenn der Server einen verlangt
+   (HTTP 401).
+
+Für GGUF-Modelle, die mit beiden Engines laufen können, fragt die App beim
+Laden: **llama.cpp** oder **Tarkh**. `.tarkh`-Dateien laufen ausschließlich
+über Tarkh und werden ohne Auswahl geladen.
 
 ## 3. Modelle laden (normale Modell-UI)
 
