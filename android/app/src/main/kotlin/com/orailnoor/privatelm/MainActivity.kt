@@ -42,6 +42,7 @@ class MainActivity : FlutterActivity() {
     private var multicastLock: WifiManager.MulticastLock? = null
     private var systemAiChannel: SystemAiChannel? = null
     private var shizukuChannel: ShizukuChannel? = null
+    private var tarkhEngineChannel: TarkhEngineChannel? = null
     private val localNetworkRequestCode = 4209
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -78,6 +79,8 @@ class MainActivity : FlutterActivity() {
         importChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, importChannelName)
         systemAiChannel = SystemAiChannel(flutterEngine.dartExecutor.binaryMessenger)
         shizukuChannel = ShizukuChannel(this, flutterEngine.dartExecutor.binaryMessenger)
+        tarkhEngineChannel =
+            TarkhEngineChannel(this, flutterEngine.dartExecutor.binaryMessenger)
         importChannel?.setMethodCallHandler { call, result ->
             when (call.method) {
                 "pickAndImportModel" -> {

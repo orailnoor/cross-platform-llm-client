@@ -125,6 +125,16 @@ jobs:
       - name: Fetch packages
         run: flutter pub get
 
+      - name: Build Tarkh engine for iOS
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/tarkh" && cd "$RUNNER_TEMP/tarkh"
+          git init -q
+          git remote add origin https://github.com/RubenTorney/tarkh
+          git fetch -q --depth 1 origin da22d06d52ca565d2516dbdec007c58e049e956a
+          git checkout -q FETCH_HEAD
+          TARKH_REPO="$RUNNER_TEMP/tarkh" bash "$GITHUB_WORKSPACE/tool/build_tarkh_apple.sh"
+
       - name: Build vendored llama.cpp for iOS
         run: |
           command -v cmake >/dev/null || brew install cmake

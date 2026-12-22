@@ -17,8 +17,15 @@ class SystemAiEngine extends RuntimeEngine {
   @override
   String get id => 'system_ai';
 
+  /// Anzeigename der eingebauten System-KI: auf Android ist das
+  /// Gemini, auf iPadOS/iOS die Apple Intelligence.
   @override
-  String get name => 'System AI';
+  String get name {
+    final service = _service;
+    if (service == null) return 'System AI';
+    final platformName = service.platformEngineName;
+    return platformName == 'Gemini Nano' ? 'Gemini' : platformName;
+  }
 
   @override
   List<String> get platforms => const ['android', 'ios'];

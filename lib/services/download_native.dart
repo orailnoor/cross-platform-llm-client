@@ -26,6 +26,7 @@ Future<List<String>> getDownloadedModels(String modelsDir) async {
       .listSync()
       .where((f) =>
           f.path.endsWith('.gguf') ||
+          f.path.endsWith('.tarkh') ||
           f.path.endsWith('.litertlm') ||
           f.path.endsWith('.safetensors') ||
           f.path.endsWith('.coreml') ||

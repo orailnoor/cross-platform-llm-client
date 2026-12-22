@@ -13,6 +13,12 @@ class AppConstants {
       'inference_mode'; // 'local', 'cloud', 'system' or 't3code'
   static const String keyT3ServerUrl = 't3_server_url';
   static const String keyT3Token = 't3_token';
+
+  /// Tarkh (quanta_core) OpenAI-kompatibler Server, z. B. auf einem anderen
+  /// Gerät im LAN, damit Modelle nicht überall heruntergeladen werden müssen.
+  static const String keyTarkhServerUrl = 'tarkh_server_url';
+  static const String keyTarkhServerKey = 'tarkh_server_api_key';
+  static const String keyTarkhModelId = 'tarkh_model_id';
   static const String keyT3ThreadId = 't3_thread_id';
   static const String keyT3Sequence = 't3_sequence';
 
@@ -580,6 +586,53 @@ class AppConstants {
       'size': '2.0 GB',
       'description': 'Highly versatile Anime / Stylized image generator',
       'template': 'sd',
+    },
+    // ── Tarkh / quanta_core native models (.tarkh) ───────────────────────
+    // Companion files (qwen4_ple.tarkh, *.pack drafters) are picked up
+    // automatically when they sit next to the model.
+    {
+      'name': 'Inkling 2 Mini (Tarkh S)',
+      'filename': 'Inkling-2-Mini-Tarkh-v2-S.tarkh',
+      'url':
+          'https://huggingface.co/RTorney/Inkling-2-Mini-Tarkh-Mobile-v2/resolve/main/Inkling-2-Mini-Tarkh-v2-S.tarkh',
+      'size': '5.8 GB',
+      'description':
+          'Tarkh-native model for the quanta_core engine – runs on Android and iPad',
+      'template': 'chatml',
+      'runtime': 'tarkh',
+    },
+    {
+      'name': 'Qwen4 35B-A3B (Tarkh M)',
+      'filename': 'Qwen4-35B-A3B-Tarkh-v2-M.tarkh',
+      'url':
+          'https://huggingface.co/RTorney/Qwen4-35B-A3B-Tarkh-Mobile-v2/resolve/main/Qwen4-35B-A3B-Tarkh-v2-M.tarkh',
+      'size': '8.0 GB',
+      'description':
+          'Tarkh-native Qwen4 MoE for quanta_core; qwen4_ple.tarkh next to it unlocks full speed',
+      'template': 'chatml',
+      'runtime': 'tarkh',
+    },
+    {
+      'name': 'MiniCPM5 15B-A2.5B (Tarkh S)',
+      'filename': 'MiniCPM5-15B-A2.5B-Tarkh-v2-S.tarkh',
+      'url':
+          'https://huggingface.co/RTorney/MiniCPM5-15B-A2.5B-Tarkh-Mobile-v2/resolve/main/MiniCPM5-15B-A2.5B-Tarkh-v2-S.tarkh',
+      'size': '3.7 GB',
+      'description':
+          'Compact Tarkh-native MoE for 8 GB phones and tablets (quanta_core)',
+      'template': 'chatml',
+      'runtime': 'tarkh',
+    },
+    {
+      'name': 'Nanbeige 4.3 3B (Tarkh)',
+      'filename': 'Nanbeige4.3-3B-Tarkh-v2.tarkh',
+      'url':
+          'https://huggingface.co/RTorney/Nanbeige4.3-3B-Tarkh-Mobile-v2/resolve/main/Nanbeige4.3-3B-Tarkh-v2.tarkh',
+      'size': '1.7 GB',
+      'description':
+          'Smallest Tarkh-native model – fast on phones, tablets and Raspberry Pi',
+      'template': 'chatml',
+      'runtime': 'tarkh',
     },
   ];
 

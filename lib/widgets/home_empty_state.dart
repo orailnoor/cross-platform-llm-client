@@ -10,6 +10,7 @@ import '../services/cluster_service.dart';
 import '../services/inference_service.dart';
 import '../services/system_ai_service.dart';
 import '../services/local_image_service.dart';
+import '../services/runtimes/engines/tarkh_engine.dart';
 import '../core/haptics.dart';
 
 /// Landing screen shown in the Chat tab before the first message is sent.
@@ -234,11 +235,21 @@ String providerLabel(SettingsController s) {
 }
 
 String _prettyModel(String name) => name.replaceAll(
-    RegExp(r'\.(gguf|litertlm|task|bin)$', caseSensitive: false), '');
+    RegExp(r'\.(gguf|litertlm|tarkh|pack|task|bin)$', caseSensitive: false),
+    '');
 
 // ── Model card ──────────────────────────────────────────────────────────
 
-enum _ModelState { noModels, idle, loading, readyText, readyImage, cloud, system }
+enum _ModelState {
+  noModels,
+  idle,
+  loading,
+  readyText,
+  readyImage,
+  cloud,
+  system,
+  tarkh
+}
 
 class _ModelCard extends StatelessWidget {
   final _HomeTokens t;
@@ -260,6 +271,8 @@ class _ModelCard extends StatelessWidget {
       final _ModelState state;
       if (settings.inferenceMode.value == 'system') {
         state = _ModelState.system;
+      } else if (settings.inferenceMode.value == 'tarkh') {
+        state = _ModelState.tarkh;
       } else if (settings.inferenceMode.value != 'local') {
         state = _ModelState.cloud;
       } else if (inf.isLoadingModel.value) {
@@ -298,6 +311,13 @@ class _ModelCard extends StatelessWidget {
           meta = providerLabel(settings);
           dot = t.accent;
           action = _ActionChip(t: t, label: 'Change', onTap: _openModels);
+        case _ModelState.tarkh:
+          final loaded = TarkhEngine.loadedModelName.value;
+          icon = Icons.hub_rounded;
+          title = loaded.isEmpty ? 'Tarkh' : _prettyModel(loaded);
+          meta = 'Tarkh · quanta_core';
+          dot = t.green;
+          action = _ActionChip(t: t, label: 'Switch', onTap: _openModels);
         case _ModelState.loading:
           icon = Icons.memory_rounded;
           title = _prettyModel(inf.loadedModelName.value.isNotEmpty
@@ -313,9 +333,9 @@ class _ModelCard extends StatelessWidget {
           meta = [
             'Ready',
             Get.isRegistered<ClusterService>()
-              ? Get.find<ClusterService>().splitSummary ??
-                  (inf.isGpuAccelerated.value ? 'GPU' : 'CPU')
-              : (inf.isGpuAccelerated.value ? 'GPU' : 'CPU'),
+                ? Get.find<ClusterService>().splitSummary ??
+                    (inf.isGpuAccelerated.value ? 'GPU' : 'CPU')
+                : (inf.isGpuAccelerated.value ? 'GPU' : 'CPU'),
             runtime,
           ].join(' · ');
           dot = t.green;

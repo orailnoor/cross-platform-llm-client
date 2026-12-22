@@ -18,6 +18,7 @@ import '../services/hive_service.dart';
 import '../services/t3_agent_service.dart';
 import '../services/agent_mesh_service.dart';
 import '../services/mesh_service.dart';
+import '../services/runtimes/engines/tarkh_engine.dart';
 import '../core/constants.dart';
 import '../ffi/sd_ffi_bindings.dart';
 import '../utils/thought_parser.dart';
@@ -286,8 +287,8 @@ class ChatView extends GetView<ChatController> {
       final mesh = Get.isRegistered<MeshClusterService>()
           ? Get.find<MeshClusterService>()
           : null;
-      final online = mesh?.nodes.any((n) =>
-              n.id == settings.meshModelNodeId.value && n.online) ??
+      final online = mesh?.nodes
+              .any((n) => n.id == settings.meshModelNodeId.value && n.online) ??
           false;
       return (
         name: settings.meshModelName.value.isEmpty
@@ -316,6 +317,19 @@ class ChatView extends GetView<ChatController> {
             : 'On-device · ${availability?.reason ?? 'checking…'}',
         dot: ready ? green : orange,
         canUnload: false,
+      );
+    }
+    if (settings.inferenceMode.value == 'tarkh') {
+      final loaded = TarkhEngine.loadedModelName.value;
+      final server = (Get.find<HiveService>()
+                  .getSetting<String>(AppConstants.keyTarkhServerUrl) ??
+              '')
+          .trim();
+      return (
+        name: loaded.isNotEmpty ? pretty(loaded) : 'Tarkh',
+        meta: server.isEmpty ? 'Tarkh engine' : 'Tarkh · $server',
+        dot: green,
+        canUnload: loaded.isNotEmpty,
       );
     }
     if (settings.inferenceMode.value != 'local') {
@@ -928,10 +942,9 @@ class ChatView extends GetView<ChatController> {
                     // Any local text model can read documents: their text is
                     // extracted and inlined into the prompt. System AI is
                     // text-only for now but can read documents the same way.
-                    final isLocalText =
-                        (s.inferenceMode.value == 'local' &&
-                                inf.isModelLoaded.value) ||
-                            isSystem;
+                    final isLocalText = (s.inferenceMode.value == 'local' &&
+                            inf.isModelLoaded.value) ||
+                        isSystem;
                     if (!isCloud && !isLocalText) {
                       return const SizedBox.shrink();
                     }

@@ -21,6 +21,7 @@ import '../services/node_background_service.dart';
 import '../services/shizuku_service.dart';
 import '../models/agent_mesh_host.dart';
 import '../services/t3_agent_service.dart';
+import '../services/runtimes/engines/tarkh_engine.dart';
 import 'cluster_view.dart';
 import 'resources_view.dart';
 import 'log_view.dart';
@@ -74,6 +75,7 @@ class SettingsView extends GetView<SettingsController> {
                 title: 'Inference mode',
                 value: switch (controller.inferenceMode.value) {
                   'local' => 'Local',
+                  'tarkh' => 'Tarkh',
                   't3code' => 'T3 Code',
                   'agentmesh' => 'Agent Mesh',
                   'system' => 'System AI',
@@ -279,6 +281,13 @@ class SettingsView extends GetView<SettingsController> {
             onTap: () => controller.setInferenceMode('local'),
           ),
           AppRow(
+            icon: Icons.hub_rounded,
+            title: 'Tarkh',
+            subtitle: _tarkhInferenceSubtitle(),
+            selected: controller.inferenceMode.value == 'tarkh',
+            onTap: () => controller.setInferenceMode('tarkh'),
+          ),
+          AppRow(
             icon: Icons.cloud_outlined,
             title: 'Cloud API',
             subtitle: providerLabel(controller),
@@ -318,11 +327,22 @@ class SettingsView extends GetView<SettingsController> {
     final mesh = Get.find<AgentMeshService>();
     final host = mesh.currentHost;
     if (mesh.isConnected.value) {
-      return host == null ? 'Connected' : 'Connected · ${host.host}:${host.port}';
+      return host == null
+          ? 'Connected'
+          : 'Connected · ${host.host}:${host.port}';
     }
     return mesh.status.value == 'connecting'
         ? 'Connecting…'
         : 'No host connected';
+  }
+
+  String _tarkhInferenceSubtitle() {
+    final loaded = TarkhEngine.loadedModelName.value;
+    if (loaded.isNotEmpty) return 'Loaded · $loaded';
+    final hive = Get.find<HiveService>();
+    final url =
+        (hive.getSetting<String>(AppConstants.keyTarkhServerUrl) ?? '').trim();
+    return url.isEmpty ? 'No server configured' : url;
   }
 
   String _systemAiSubtitle() {
@@ -346,8 +366,8 @@ class SettingsView extends GetView<SettingsController> {
 
   void _showAgentMeshSheet(BuildContext context) {
     Haptics.selectionClick();
-    showAppSheet(
-        context, title: 'Agent Mesh', builder: (ctx) => _AgentMeshSheet());
+    showAppSheet(context,
+        title: 'Agent Mesh', builder: (ctx) => _AgentMeshSheet());
   }
 
   Widget _buildSystemPromptGroup(BuildContext context) {
@@ -887,8 +907,8 @@ class SettingsView extends GetView<SettingsController> {
                 padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
                 child: PillButton(
                   label: 'Reset to default',
-                  onPressed: () =>
-                      controller.setContextSize(AppConstants.defaultContextSize),
+                  onPressed: () => controller
+                      .setContextSize(AppConstants.defaultContextSize),
                 ),
               ),
             ),
@@ -946,7 +966,7 @@ class SettingsView extends GetView<SettingsController> {
               AppNotice(warning,
                   icon: Icons.warning_amber_rounded, color: warnColor),
           ],
-        );
+    );
   }
 
   Widget _buildImageGenerationGroup(BuildContext context) {
@@ -1092,7 +1112,8 @@ class SettingsView extends GetView<SettingsController> {
       AppRow(
         icon: Icons.notifications_active_outlined,
         title: 'Run node in background',
-        subtitle: 'Keeps the mesh node and API server alive while in background',
+        subtitle:
+            'Keeps the mesh node and API server alive while in background',
         trailing: Switch(
           value: node.enabled.value,
           onChanged: _toggleNodeBackground,
@@ -1689,6 +1710,7 @@ class _T3SettingsSectionState extends State<_T3SettingsSection> {
     );
   }
 }
+
 /// A settings section on its own page. Rebuilds with the controller state.
 class _SettingsPage extends StatelessWidget {
   final String title;
@@ -1751,14 +1773,14 @@ class _AgentMeshSheetState extends State<_AgentMeshSheet> {
     }
     await Get.find<SettingsController>().addAgentMeshHost(
         host: AgentMeshHost(
-          id: '',
-          host: host,
-          port: int.tryParse(_portController.text.trim()) ?? 22,
-          user: _userController.text.trim(),
-          password: _passwordController.text.trim().isEmpty
-              ? null
-              : _passwordController.text,
-        ));
+      id: '',
+      host: host,
+      port: int.tryParse(_portController.text.trim()) ?? 22,
+      user: _userController.text.trim(),
+      password: _passwordController.text.trim().isEmpty
+          ? null
+          : _passwordController.text,
+    ));
     _hostController.clear();
     _portController.text = '22';
     _userController.clear();

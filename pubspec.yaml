@@ -21,6 +21,8 @@ dependencies:
   llama_flutter_android: ^0.2.0
   sd_flutter_android:
     path: local_plugins/sd_flutter_android
+  tarkh_flutter_apple:
+    path: local_plugins/tarkh_flutter_apple
 
   # FFI for native library interop
   ffi: ^2.1.2

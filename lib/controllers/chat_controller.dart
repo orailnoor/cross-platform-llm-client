@@ -24,6 +24,7 @@ import '../services/inference_service.dart';
 import '../services/mesh_service.dart';
 import '../services/cloud_service.dart';
 import '../services/agent_mesh_service.dart';
+import '../services/runtimes/engines/tarkh_engine.dart';
 import '../services/system_ai_service.dart';
 import '../services/system_ai_notification_service.dart';
 import '../services/t3_agent_service.dart';
@@ -221,7 +222,8 @@ class ChatController extends GetxController {
     if (sid.isEmpty) return;
     final idx = sessions.indexWhere((s) => s.id == sid);
     if (idx < 0) return;
-    final updated = sessions[idx].copyWith(workspaceId: currentWorkspaceId.value);
+    final updated =
+        sessions[idx].copyWith(workspaceId: currentWorkspaceId.value);
     sessions[idx] = updated;
     _hive.saveSession(updated.id, updated.toMap());
   }
@@ -500,6 +502,9 @@ class ChatController extends GetxController {
           ? inf.contextTokensTotal.value
           : s.contextSize.value;
       if (ctx > 0) limit = (ctx * 2).clamp(2000, 12000).toInt();
+    } else if (s.inferenceMode.value == 'tarkh') {
+      // quanta_core läuft standardmäßig mit 2048 Kontext.
+      limit = 6000;
     }
     if (content.length <= limit) return content;
     return '${content.substring(0, limit)}\n\n[File truncated to fit the model\'s context window]';
@@ -815,6 +820,23 @@ class ChatController extends GetxController {
             );
           }
         }
+      } else if (inferenceMode == 'tarkh') {
+        // Tarkh-Modell: läuft auf diesem Gerät oder auf einem Tarkh-Server
+        // im LAN – in beiden Fällen über dieselbe OpenAI-kompatible API.
+        final tarkh = TarkhEngine();
+        rawResponse = await tarkh.chat(
+          prompt: effectiveText,
+          systemPrompt: _effectiveSystemPrompt,
+          history: history,
+          maxTokens: Get.find<SettingsController>().maxTokens.value,
+          temperature: Get.find<SettingsController>().temperature.value,
+          onToken: (token) {
+            if (generationId != _generationSerial) return;
+            streamingResponse.value += token;
+            trackThoughtTiming();
+            _scrollToBottom();
+          },
+        );
       } else if (inferenceMode == 'mesh') {
         // The user picked a model hosted by another mesh device.
         final mesh = Get.find<MeshClusterService>();
@@ -861,8 +883,7 @@ class ChatController extends GetxController {
         }
       } else if (inferenceMode == 'system') {
         final systemAi = Get.find<SystemAiService>();
-        final systemAiNotifications =
-            Get.find<SystemAiNotificationService>();
+        final systemAiNotifications = Get.find<SystemAiNotificationService>();
         final generatedAt = DateTime.now();
         systemAiNotifications.start(engineName: systemAi.platformEngineName);
         rawResponse = await systemAi.generate(
@@ -912,8 +933,9 @@ class ChatController extends GetxController {
             throw StateError(
                 'Agent Mesh: No agents found. Add a host in Settings > Agent Mesh.');
           }
-          agentName =
-              agents.first.name.isNotEmpty ? agents.first.name : agents.first.id;
+          agentName = agents.first.name.isNotEmpty
+              ? agents.first.name
+              : agents.first.id;
           await mesh.setActiveAgent(agentName);
         }
         await mesh.send(agentName, effectiveText);
@@ -946,7 +968,9 @@ class ChatController extends GetxController {
       // Stop streaming UI
       final tps = inferenceMode == 'local'
           ? Get.find<InferenceService>().tokensPerSecond.value
-          : null;
+          : inferenceMode == 'tarkh'
+              ? TarkhEngine.lastTokensPerSecond.value
+              : null;
       isStreaming.value = false;
       streamingAttachmentType.value = null;
       streamingResponse.value = '';
@@ -1080,8 +1104,7 @@ class ChatController extends GetxController {
         imageGenTotal.value = total;
         if (step >= total && total > 0) {
           imageGenDecoding.value = true;
-          print(
-              '[ChatController] Sampling complete, VAE decode in progress');
+          print('[ChatController] Sampling complete, VAE decode in progress');
           imageNotifications.decoding();
         }
         if (step > 0 && total > 0 && step < total) {
@@ -1231,9 +1254,13 @@ class ChatController extends GetxController {
     final mode = settings.inferenceMode.value;
     final modelName = mode == 'local'
         ? inference.loadedModelName.value
-        : mode == 'system'
-            ? Get.find<SystemAiService>().platformEngineName
-            : settings.selectedCloudModelName;
+        : mode == 'tarkh'
+            ? (TarkhEngine.loadedModelName.value.isNotEmpty
+                ? TarkhEngine.loadedModelName.value
+                : 'Tarkh')
+            : mode == 'system'
+                ? Get.find<SystemAiService>().platformEngineName
+                : settings.selectedCloudModelName;
     final base = settings.effectiveSystemPromptForModel(modelName);
 
     String workspaceBlock = '';

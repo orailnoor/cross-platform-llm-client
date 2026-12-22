@@ -1,0 +1,24 @@
+@import "tailwindcss";
+
+@theme {
+  --color-jarvis-bg: #0b0f14;
+  --color-jarvis-panel: #121821;
+  --color-jarvis-border: #1f2a37;
+  --color-jarvis-accent: #22d3ee;
+  --color-jarvis-accent2: #a78bfa;
+}
+
+html, body, #root { height: 100%; }
+body {
+  margin: 0;
+  background: #0b0f14;
+  color: #e5e7eb;
+  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  -webkit-tap-highlight-color: transparent;
+  overscroll-behavior-y: none;
+}
+* { box-sizing: border-box; }
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-thumb { background: #24303f; border-radius: 3px; }
+.safe-bottom { padding-bottom: env(safe-area-inset-bottom); }
+.card { background: #121821; border: 1px solid #1f2a37; border-radius: 14px; }

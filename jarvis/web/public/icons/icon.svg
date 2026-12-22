@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <rect width="512" height="512" rx="96" fill="#0b0f14"/>
+  <circle cx="256" cy="256" r="176" fill="none" stroke="#164e63" stroke-width="10"/>
+  <circle cx="256" cy="256" r="132" fill="none" stroke="#22d3ee" stroke-width="14" stroke-dasharray="620 210" stroke-linecap="round" transform="rotate(-90 256 256)"/>
+  <circle cx="256" cy="256" r="86" fill="none" stroke="#a78bfa" stroke-width="10" stroke-dasharray="300 240" stroke-linecap="round" transform="rotate(35 256 256)"/>
+  <circle cx="256" cy="256" r="42" fill="#22d3ee"/>
+  <circle cx="256" cy="256" r="18" fill="#0b0f14"/>
+  <text x="256" y="452" font-family="ui-sans-serif, system-ui, sans-serif" font-size="56" font-weight="600" letter-spacing="14" fill="#e5e7eb" text-anchor="middle">JARVIS</text>
+</svg>

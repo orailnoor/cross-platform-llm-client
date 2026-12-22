@@ -13,6 +13,7 @@ import '../services/inference_service.dart';
 import '../services/local_image_service.dart';
 import '../services/mesh/mesh_logic.dart';
 import '../services/system_ai_service.dart';
+import '../services/runtimes/engines/tarkh_engine.dart';
 
 const _tabular = [FontFeature.tabularFigures()];
 
@@ -226,7 +227,11 @@ class ModelView extends GetView<ModelController> {
       final String name;
       final String meta;
       final IconData icon;
-      if (localImage.isModelLoaded.value) {
+      if (TarkhEngine.loadedModelName.value.isNotEmpty) {
+        name = TarkhEngine.loadedModelName.value;
+        meta = 'Loaded · Tarkh engine';
+        icon = Icons.hub_rounded;
+      } else if (localImage.isModelLoaded.value) {
         name = localImage.loadedModelName.value;
         meta =
             'Loaded · Image generation · ${localImage.isUsingGpu.value ? 'GPU accelerated' : 'CPU'}';
@@ -1505,7 +1510,8 @@ class ModelView extends GetView<ModelController> {
       final inference = Get.find<InferenceService>();
       final localImage = Get.find<LocalImageService>();
       final isActive = inference.loadedModelName.value == actualFilename ||
-          localImage.loadedModelName.value == actualFilename;
+          localImage.loadedModelName.value == actualFilename ||
+          TarkhEngine.loadedModelName.value == actualFilename;
       final isCurrentlyDownloading =
           controller.isDownloadingModel(model.filename);
       final isAnyModelLoading =
@@ -1523,11 +1529,13 @@ class ModelView extends GetView<ModelController> {
           .clamp(0.0, 100.0)
           .toStringAsFixed(0);
 
-      final runtime = controller.isLiteRtModel(model)
-          ? 'LiteRT'
-          : controller.isLlamaModel(model)
-              ? 'GGUF'
-              : null;
+      final runtime = actualFilename.toLowerCase().endsWith('.tarkh')
+          ? 'Tarkh'
+          : controller.isLiteRtModel(model)
+              ? 'LiteRT'
+              : controller.isLlamaModel(model)
+                  ? 'GGUF'
+                  : null;
 
       // Primary action (right). While downloading: a progress ring with the
       // percentage (cancel lives in the pinned downloads card at the top).
@@ -1857,7 +1865,9 @@ class ModelView extends GetView<ModelController> {
     final online = hosts.where((h) => h.online).toList();
     final hostLabel = hosts.isEmpty
         ? m.nodeName
-        : hosts.map((h) => h.online ? h.name : '${h.name} (offline)').join(', ');
+        : hosts
+            .map((h) => h.online ? h.name : '${h.name} (offline)')
+            .join(', ');
     // Selection follows the model, not the host: the same model served by
     // another device still counts as selected.
     final selected = settings.inferenceMode.value == 'mesh' &&
@@ -1892,7 +1902,8 @@ class ModelView extends GetView<ModelController> {
                   tooltip: 'Unload on ${online.first.name}',
                   visualDensity: VisualDensity.compact,
                   icon: const Icon(Icons.stop_circle_outlined, size: 20),
-                  onPressed: () => _unloadTextOnNode(context, mesh, online.first),
+                  onPressed: () =>
+                      _unloadTextOnNode(context, mesh, online.first),
                 ),
             ])
           : null,
@@ -1936,8 +1947,8 @@ class ModelView extends GetView<ModelController> {
       title: 'Load on another device',
       subtitle: filename,
       builder: (ctx) => Obx(() {
-        final candidates =
-            MeshLogic.imageHostCandidates(nodes: mesh.nodes, selfId: mesh.nodeId);
+        final candidates = MeshLogic.imageHostCandidates(
+            nodes: mesh.nodes, selfId: mesh.nodeId);
         final loaded = candidates.where((n) => n.imageModelLoaded).toList();
         final working = busy.isNotEmpty;
         return Column(
@@ -2006,8 +2017,7 @@ class ModelView extends GetView<ModelController> {
         ok ? 'Image model' : 'Model not loaded',
         (result['result'] ?? '').toString(),
         tone: ok ? ToastTone.success : ToastTone.warning,
-        duration:
-            ok ? const Duration(seconds: 3) : const Duration(seconds: 6),
+        duration: ok ? const Duration(seconds: 3) : const Duration(seconds: 6),
       );
     } catch (e) {
       final message = e.toString();

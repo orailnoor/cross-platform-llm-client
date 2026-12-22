@@ -96,3 +96,6 @@ local_plugins/llama_flutter_android/ios/llama_ios/*
 
 # Rust build artifacts for plm-node
 rust/plm-node/target/
+
+# Tarkh engine binaries (built by tool/build_tarkh_android.sh)
+android/app/src/main/jniLibs/arm64-v8a/libquanta_core*.so

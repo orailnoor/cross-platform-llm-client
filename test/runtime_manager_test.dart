@@ -64,13 +64,53 @@ class _FakeEngine implements RuntimeEngine {
       ];
 }
 
+const _fakeEngineIds = <String>[
+  'fake_dup',
+  'fake_info',
+  'fake_unavail',
+  'fake_bench',
+  'fake_all',
+  'fake_crash',
+];
+
 void main() {
+  setUp(() {
+    // Test-Only Engine-IDs müssen erst erlaubt sein, um über den
+    // exklusiven Selektor registriert zu werden.
+    RuntimeManager.allowedEngineIds.addAll(_fakeEngineIds);
+  });
+
+  tearDown(() {
+    for (final id in _fakeEngineIds) {
+      RuntimeManager.allowedEngineIds.remove(id);
+    }
+  });
+
   test('default engines are registered', () {
     final ids = RuntimeManager.instance.engines.map((e) => e.id).toSet();
-    expect(
-        ids,
-        containsAll(
-            ['llama_cpp', 'bitnet_cpp', 'litert', 'sd_cpp', 'exo']));
+    expect(ids, containsAll(['llama_cpp', 'sd_cpp', 'system_ai', 'tarkh']));
+  });
+
+  test('tarkh is selectable as a cross-device engine', () {
+    final tarkh = RuntimeManager.instance.find('tarkh');
+    expect(tarkh, isA<RuntimeEngine>());
+    expect(tarkh!.platforms, containsAll(['android', 'ipados', 'ios']));
+  });
+
+  test('removed engines are not selectable', () {
+    final ids = RuntimeManager.instance.engines.map((e) => e.id).toSet();
+    expect(ids, isNot(contains('bitnet_cpp')));
+    expect(ids, isNot(contains('litert')));
+    expect(ids, isNot(contains('exo')));
+    expect(ids, isNot(contains('t3code')));
+    expect(ids, isNot(contains('agentmesh')));
+  });
+
+  test('registerEngine ignores engine ids outside the allowlist', () {
+    final before = RuntimeManager.instance.engines.length;
+    RuntimeManager.instance.registerEngine(_FakeEngine(id: 'bitnet_cpp'));
+    expect(RuntimeManager.instance.find('bitnet_cpp'), isNull);
+    expect(RuntimeManager.instance.engines.length, before);
   });
 
   test('find returns engine by id or null', () {

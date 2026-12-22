@@ -49,6 +49,13 @@
 
 
 
+        <!-- Keeps the local Tarkh (quanta_core) model server alive. -->
+        <service
+            android:name=".TarkhForegroundService"
+            android:enabled="true"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
         <service
             android:name="id.flutter.flutter_background_service.BackgroundService"
             android:enabled="true"
