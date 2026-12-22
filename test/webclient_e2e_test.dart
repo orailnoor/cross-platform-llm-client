@@ -27,6 +27,10 @@ void main() {
 
   test(
     'serves the chat web client with the real model',
+    // Environment-dependent: needs libplm_bridge.so on LD_LIBRARY_PATH plus a
+    // local GGUF model, so it cannot run in a plain `flutter test`. Run it
+    // manually with the command documented in the header comment above.
+    skip: 'Requires libplm_bridge.so and a local GGUF model (manual run only)',
     timeout: const Timeout(Duration(minutes: 30)),
     () async {
       const modelPath =
