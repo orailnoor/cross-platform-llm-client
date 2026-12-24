@@ -319,17 +319,38 @@ class ChatView extends GetView<ChatController> {
         canUnload: false,
       );
     }
-    if (settings.inferenceMode.value == 'tarkh') {
-      final loaded = TarkhEngine.loadedModelName.value;
-      final server = (Get.find<HiveService>()
-                  .getSetting<String>(AppConstants.keyTarkhServerUrl) ??
-              '')
-          .trim();
+    if (settings.inferenceMode.value == 't3code') {
+      final agent = Get.find<T3AgentService>();
+      agent.settingsRevision.value;
+      final connected = agent.isConnected.value;
+      final configured = agent.serverUrl.isNotEmpty && agent.token.isNotEmpty;
       return (
-        name: loaded.isNotEmpty ? pretty(loaded) : 'Tarkh',
-        meta: server.isEmpty ? 'Tarkh engine' : 'Tarkh · $server',
-        dot: green,
-        canUnload: loaded.isNotEmpty,
+        name: agent.modelId.isEmpty ? 'T3 Code' : pretty(agent.modelId),
+        meta: connected ? 'T3 Code · Connected'
+            : agent.status.value == 'resuming' ? 'T3 Code · Connecting…'
+            : configured ? 'T3 Code · Disconnected'
+            : 'T3 Code · Configure server',
+        dot: connected ? green : orange,
+        canUnload: false,
+      );
+    }
+    if (settings.inferenceMode.value == 'tarkh') {
+      TarkhEngine.settingsRevision.value;
+      final loaded = TarkhEngine.loadedModelName.value;
+      final local = TarkhEngine.localServerUrl.value.isNotEmpty;
+      final hive = Get.find<HiveService>();
+      final server =
+          (hive.getSetting<String>(AppConstants.keyTarkhServerUrl) ?? '').trim();
+      final model =
+          (hive.getSetting<String>(AppConstants.keyTarkhModelId) ?? '').trim();
+      return (
+        name: local && loaded.isNotEmpty ? pretty(loaded)
+            : model.isNotEmpty ? pretty(model) : 'Tarkh',
+        meta: local ? 'Tarkh · On-device'
+            : server.isEmpty ? 'Tarkh · Configure server'
+            : 'Tarkh · Remote server configured',
+        dot: local ? green : server.isEmpty ? orange : _appleBlue(context),
+        canUnload: local,
       );
     }
     if (settings.inferenceMode.value != 'local') {
@@ -501,10 +522,16 @@ class ChatView extends GetView<ChatController> {
                 const SizedBox(height: 24),
                 Row(children: [
                   Expanded(
-                    child: TonalButton.neutral(ctx, label: 'Switch model',
+                    child: TonalButton.neutral(ctx,
+                        label: const {'t3code', 'tarkh', 'agentmesh'}.contains(
+                            Get.find<SettingsController>().inferenceMode.value)
+                            ? 'Configure integration' : 'Switch model',
                         onTap: () {
                       Navigator.pop(ctx);
-                      Get.find<HomeController>().changeTab(1);
+                      final mode = Get.find<SettingsController>().inferenceMode.value;
+                      Get.find<HomeController>().changeTab(
+                        const {'t3code', 'tarkh', 'agentmesh'}.contains(mode) ? 3 : 1,
+                      );
                     }),
                   ),
                   if (info.canUnload) ...[

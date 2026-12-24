@@ -29,6 +29,9 @@ class AppConstants {
 
   /// Automatically find and connect to the T3 Code server in the LAN.
   static const String keyT3AutoConnect = 't3_auto_connect';
+  /// New T3 threads require approvals unless explicitly opted into full access.
+  static const String keyT3RuntimeMode = 't3_runtime_mode';
+  static const String keyT3ThreadRuntimeMode = 't3_thread_runtime_mode';
   static const String keyCloudProvider =
       'cloud_provider'; // 'openai', 'anthropic', 'google', 'kimi'
   static const String keyOpenaiKey = 'openai_api_key';

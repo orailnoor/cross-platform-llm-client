@@ -7,6 +7,7 @@ import 'package:http/http.dart' as http;
 import 'package:uuid/uuid.dart';
 
 import '../core/constants.dart';
+import '../core/server_endpoint.dart';
 import 'app_log_service.dart';
 import 'hive_service.dart';
 import 'runtimes/runtime_engine.dart' show TrafficStats;
@@ -30,8 +31,11 @@ typedef T3WsConnector = Future<T3WsChannel> Function(Uri url);
 
 /// A project exposed by the server (`GET /api/projects`).
 class T3ProjectOption {
-  const T3ProjectOption(
-      {required this.id, required this.title, this.workspaceRoot = ''});
+  const T3ProjectOption({
+    required this.id,
+    required this.title,
+    this.workspaceRoot = '',
+  });
 
   final String id;
   final String title;
@@ -48,8 +52,11 @@ class T3ProviderOption {
 
 /// A model exposed by the server (`GET /api/model`).
 class T3ModelOption {
-  const T3ModelOption(
-      {required this.id, required this.providerId, required this.name});
+  const T3ModelOption({
+    required this.id,
+    required this.providerId,
+    required this.name,
+  });
 
   final String id;
   final String providerId;
@@ -189,6 +196,7 @@ class T3AgentService extends GetxService {
   int _reconnectAttempts = 0;
   bool _disposed = false;
   bool _stopping = false;
+  bool _savingSettings = false;
 
   int bytesSent = 0;
   int bytesReceived = 0;
@@ -210,13 +218,84 @@ class T3AgentService extends GetxService {
   String get modelId =>
       (_hive.getSetting<String>(AppConstants.keyT3ModelId) ?? '').trim();
 
-  /// Whether T3 connects in the background on its own. Default on.
+  /// Least privilege for new threads; full access is an explicit opt-in.
+  String get runtimeMode =>
+      _hive.getSetting<String>(AppConstants.keyT3RuntimeMode) == 'full-access'
+          ? 'full-access'
+          : 'approval-required';
+
+  /// Whether T3 connects to an explicitly configured server in the background.
+  /// LAN discovery only suggests addresses, never rebinds a credential.
   bool get autoConnectEnabled =>
       _hive.getSetting<bool>(AppConstants.keyT3AutoConnect) ?? true;
 
   Future<void> setAutoConnect(bool value) async {
     await _hive.setSetting(AppConstants.keyT3AutoConnect, value);
+    if (!value) _cancelReconnectTimer();
     notifySettingsChanged();
+  }
+
+  /// Update the connection tuple together. Stop the old socket before changing
+  /// endpoints, so a partially written setting cannot authenticate to a new
+  /// host with the preceding host's credential.
+  Future<void> saveConnectionSettings({
+    required String url,
+    required String accessToken,
+    required String project,
+    required String provider,
+    required String model,
+    required String mode,
+  }) async {
+    if (_savingSettings) throw StateError('Settings are already being saved.');
+    final normalized = normalizeServerUrl(url);
+    final newToken = accessToken.trim();
+    if (normalized.isEmpty && newToken.isNotEmpty) {
+      throw const FormatException('Set the server URL before its token.');
+    }
+    final newMode = mode == 'full-access' ? 'full-access' : 'approval-required';
+    final endpointChanged = normalized != serverUrl || newToken != token;
+    final targetChanged = endpointChanged ||
+        project.trim() != projectId ||
+        provider.trim() != providerInstanceId ||
+        model.trim() != modelId ||
+        newMode != runtimeMode;
+    _savingSettings = true;
+    try {
+      if (targetChanged) {
+        if (endpointChanged || _sessions.isNotEmpty || _connecting != null) {
+          await disconnect();
+          try {
+            await _connecting;
+          } catch (_) {
+            // A stopped attempt must not prevent saving the new settings.
+          }
+          _lastAutoConnectAt = null;
+        } else {
+          await _flushSequenceWrites();
+        }
+        _textByItemId.clear();
+        _runStatusByThread.clear();
+        _lastFinalTextByThread.clear();
+        _sequenceByThreadId.clear();
+        currentSessionTitle.value = '';
+        currentSessionState.value = '';
+        lastError.value = '';
+      }
+      await _hive.settingsBox.putAll({
+        AppConstants.keyT3ServerUrl: normalized,
+        AppConstants.keyT3Token: newToken,
+        AppConstants.keyT3ProjectId: project.trim(),
+        AppConstants.keyT3ProviderInstanceId: provider.trim(),
+        AppConstants.keyT3ModelId: model.trim(),
+        AppConstants.keyT3RuntimeMode: newMode,
+        if (targetChanged) AppConstants.keyT3ThreadId: '',
+        if (targetChanged) AppConstants.keyT3ThreadRuntimeMode: '',
+        if (targetChanged) AppConstants.keyT3Sequence: 0,
+      });
+      notifySettingsChanged();
+    } finally {
+      _savingSettings = false;
+    }
   }
 
   @override
@@ -229,11 +308,6 @@ class T3AgentService extends GetxService {
       if (event.key == AppConstants.keyInferenceMode &&
           event.value == 't3code') {
         unawaited(_autoConnectForMode());
-      } else if ((event.key == AppConstants.keyT3ServerUrl ||
-              event.key == AppConstants.keyT3Token) &&
-          serverUrl.isNotEmpty &&
-          token.isNotEmpty) {
-        unawaited(maybeAutoConnect());
       }
     });
     // Never block startup: discovery and the connection attempt run in the
@@ -246,8 +320,8 @@ class T3AgentService extends GetxService {
     try {
       if (!autoConnectEnabled) return;
       if (serverUrl.isEmpty) {
-        final found = await discoverAndSave();
-        if (found == null) return;
+        await discoverServers();
+        return;
       }
       if (await maybeAutoConnect()) await ensureLaunchDefaults();
     } catch (e) {
@@ -267,10 +341,7 @@ class T3AgentService extends GetxService {
       // cloud users do not get a LAN scan on every start.
       final mode = _hive.getSetting<String>(AppConstants.keyInferenceMode);
       if (mode != 't3code') return;
-      final found = await discoverAndSave();
-      if (found != null && token.isNotEmpty) {
-        if (await maybeAutoConnect()) await ensureLaunchDefaults();
-      }
+      await discoverServers();
     } catch (e) {
       _log.warning('T3 Code background start failed', details: e);
     }
@@ -308,6 +379,9 @@ class T3AgentService extends GetxService {
 
   /// Connects once; concurrent callers share the same attempt.
   Future<void> connect() {
+    if (_savingSettings) {
+      return Future<void>.error(StateError('T3 settings are being saved.'));
+    }
     if (isConnected.value) return Future<void>.value();
     return _connecting ??= _connect().whenComplete(() => _connecting = null);
   }
@@ -318,13 +392,18 @@ class T3AgentService extends GetxService {
     status.value = 'resuming';
     lastError.value = '';
     try {
-      final ticket = await _issueTicket();
+      final base = _endpointBase;
+      final accessToken = this.token;
+      final ticket = await _issueTicket(base, accessToken);
       if (_disposed || _stopping) return;
+      if (base != _endpointBase || accessToken != this.token) {
+        throw StateError('T3 settings changed during connection.');
+      }
       final token = Object();
       _connectionToken = token;
       final connecting = _T3WsRpc.connect(
         _connectSocket,
-        wsUrlFor(serverUrl, ticket),
+        wsUrlFor(base, ticket),
         onClosed: () => _onSocketClosed(token),
         onFrame: _handleStreamFrame,
       );
@@ -336,7 +415,11 @@ class T3AgentService extends GetxService {
         unawaited(connecting.then((late) => late.close(), onError: (_) {}));
         rethrow;
       }
-      if (_disposed || _stopping || rpc.isClosed) {
+      if (_disposed ||
+          _stopping ||
+          rpc.isClosed ||
+          base != _endpointBase ||
+          accessToken != this.token) {
         await rpc.close();
         if (!_disposed && !_stopping) {
           throw StateError('T3 WebSocket closed during connect.');
@@ -385,10 +468,15 @@ class T3AgentService extends GetxService {
     await connect();
     final rpc = _rpc;
     final threadId = cachedThreadId;
-    if (rpc != null && threadId != null) {
+    if (rpc != null &&
+        threadId != null &&
+        _hive.getSetting<String>(AppConstants.keyT3ThreadRuntimeMode) ==
+            runtimeMode) {
       try {
         final projection = await rpc.request(
-            'orchestration.getThreadProjection', {'threadId': threadId});
+          'orchestration.getThreadProjection',
+          {'threadId': threadId},
+        );
         _applyProjection(threadId, projection);
         subscribe(threadId: threadId, afterSequence: cachedSequence);
       } catch (e) {
@@ -403,7 +491,7 @@ class T3AgentService extends GetxService {
   /// Never throws: every caller is a UI or startup path. A failed attempt is
   /// retried after a cooldown instead of on every rebuild.
   Future<bool> maybeAutoConnect() async {
-    if (!autoConnectEnabled) return isConnected.value;
+    if (!autoConnectEnabled || _savingSettings) return isConnected.value;
     if (isConnected.value) return true;
     if (serverUrl.isEmpty || token.isEmpty) return false;
     if (status.value == 'resuming') return false;
@@ -454,34 +542,38 @@ class T3AgentService extends GetxService {
   int get reconnectAttempts => _reconnectAttempts;
 
   void _scheduleReconnect() {
-    if (_disposed || _stopping) return;
+    if (_disposed || _stopping || !autoConnectEnabled) return;
     _reconnectTimer?.cancel();
     final delay = reconnectDelayFor(_reconnectAttempts);
     _reconnectAttempts++;
     _reconnectTimer = Timer(delay, () {
       _reconnectTimer = null;
-      if (_disposed || _stopping || isConnected.value) return;
-      unawaited(reconnect().catchError((Object e, StackTrace st) {
-        _log.error('T3 Code reconnect failed', details: e);
-        _scheduleReconnect();
-      }));
+      if (_disposed || _stopping || !autoConnectEnabled || isConnected.value)
+        return;
+      unawaited(
+        reconnect().catchError((Object e, StackTrace st) {
+          _log.error('T3 Code reconnect failed', details: e);
+          _scheduleReconnect();
+        }),
+      );
     });
   }
 
-  Future<String> _issueTicket() async {
-    final base = _endpointBase;
+  Future<String> _issueTicket(String base, String accessToken) async {
     if (base.isEmpty) {
       throw Exception('T3 Server-URL nicht konfiguriert.');
     }
-    if (token.isEmpty) {
+    if (accessToken.isEmpty) {
       throw Exception('T3 Token nicht konfiguriert.');
     }
-    final headers = {'Authorization': 'Bearer $token'};
+    final headers = {'Authorization': 'Bearer $accessToken'};
     try {
-      final response = await _http
-          .post(Uri.parse('$base/api/auth/websocket-ticket/rpc'),
-              headers: headers)
-          .timeout(_ticketTimeout);
+      final response = await _requestWithoutRedirect(
+        'POST',
+        '$base/api/auth/websocket-ticket/rpc',
+        headers: headers,
+        timeout: _ticketTimeout,
+      );
       if (response.statusCode == 200) {
         final ticket = _ticketOf(response.body);
         if (ticket != null) return ticket;
@@ -490,9 +582,12 @@ class T3AgentService extends GetxService {
     } catch (_) {
       // Older servers only expose the bare endpoint.
     }
-    final response = await _http
-        .post(Uri.parse('$base/api/auth/websocket-ticket'), headers: headers)
-        .timeout(_ticketTimeout);
+    final response = await _requestWithoutRedirect(
+      'POST',
+      '$base/api/auth/websocket-ticket',
+      headers: headers,
+      timeout: _ticketTimeout,
+    );
     if (response.statusCode != 200) {
       throw Exception('Ticket-Anfrage fehlgeschlagen: ${response.statusCode}');
     }
@@ -516,14 +611,7 @@ class T3AgentService extends GetxService {
   /// user leaves the scheme out.
   String get _endpointBase => normalizeServerUrl(serverUrl);
 
-  static String normalizeServerUrl(String raw) {
-    final value = raw.trim();
-    if (value.isEmpty) return '';
-    final withScheme = RegExp(r'^[a-zA-Z][a-zA-Z0-9+.-]*://').hasMatch(value)
-        ? value
-        : 'http://$value';
-    return withScheme.replaceAll(RegExp(r'/+$'), '');
-  }
+  static String normalizeServerUrl(String raw) => normalizeServerEndpoint(raw);
 
   /// WebSocket URL for [serverUrl], keeping any path prefix and the scheme
   /// (https → wss, ws/wss as given).
@@ -541,10 +629,7 @@ class T3AgentService extends GetxService {
       host: parsed.host,
       port: parsed.hasPort ? parsed.port : null,
       path: prefix.isEmpty ? '/ws' : '$prefix/ws',
-      queryParameters: {
-        'wsTicket': ticket,
-        'orchestrationProtocol': '2',
-      },
+      queryParameters: {'wsTicket': ticket, 'orchestrationProtocol': '2'},
     );
   }
 
@@ -577,7 +662,11 @@ class T3AgentService extends GetxService {
       if (url.isNotEmpty && !result.contains(url)) result.add(url);
     }
 
-    add(normalizeServerUrl(savedUrl));
+    try {
+      add(normalizeServerUrl(savedUrl));
+    } on FormatException {
+      // Ignore an invalid saved address and continue unauthenticated probes.
+    }
     add('http://127.0.0.1:$port');
     for (final address in localAddresses) {
       add('http://$address:$port');
@@ -590,12 +679,18 @@ class T3AgentService extends GetxService {
 
   /// True when [baseUrl] answers `GET /` with HTTP 200 quickly, which is how
   /// the T3 Code server identifies itself on the LAN.
-  Future<bool> probeT3Host(String baseUrl,
-      {Duration timeout = probeTimeout}) async {
-    final base = normalizeServerUrl(baseUrl);
-    if (base.isEmpty) return false;
+  Future<bool> probeT3Host(
+    String baseUrl, {
+    Duration timeout = probeTimeout,
+  }) async {
     try {
-      final response = await _http.get(Uri.parse('$base/')).timeout(timeout);
+      final base = normalizeServerUrl(baseUrl);
+      if (base.isEmpty) return false;
+      final response = await _requestWithoutRedirect(
+        'GET',
+        '$base/',
+        timeout: timeout,
+      );
       return response.statusCode == 200;
     } catch (_) {
       return false;
@@ -634,8 +729,9 @@ class T3AgentService extends GetxService {
     }
 
     try {
-      final saved = normalizeServerUrl(serverUrl);
-      if (saved.isNotEmpty && await probe(saved)) found.add(saved);
+      // A broken saved address must not prevent unauthenticated discovery.
+      final saved = discoveryCandidates(savedUrl: serverUrl).first;
+      if (serverUrl.isNotEmpty && await probe(saved)) found.add(saved);
       const loopback = 'http://127.0.0.1:$defaultPort';
       if (found.isEmpty && await probe(loopback)) found.add(loopback);
       if (found.isEmpty) {
@@ -663,18 +759,6 @@ class T3AgentService extends GetxService {
     return List<String>.unmodifiable(found);
   }
 
-  /// Runs [discoverServers] and saves the first hit as the server URL.
-  Future<String?> discoverAndSave({List<String>? localAddresses}) async {
-    final found = await discoverServers(localAddresses: localAddresses);
-    if (found.isEmpty) return null;
-    final url = found.first;
-    if (url != normalizeServerUrl(serverUrl)) {
-      await _hive.setSetting(AppConstants.keyT3ServerUrl, url);
-      notifySettingsChanged();
-    }
-    return url;
-  }
-
   // ─── Server discovery ───────────────────────────
 
   /// Reads projects, provider instances and models from the server.
@@ -684,10 +768,14 @@ class T3AgentService extends GetxService {
   Future<T3ServerConfig> fetchServerConfig() async {
     final base = _endpointBase;
     if (base.isEmpty) throw StateError('T3 Server-URL nicht konfiguriert.');
-    if (token.isEmpty) throw StateError('T3 Token nicht konfiguriert.');
-    final projects = await _getJson('$base/api/projects');
-    final providers = await _getJsonOrNull('$base/api/provider');
-    final models = await _getJsonOrNull('$base/api/model');
+    final accessToken = token;
+    if (accessToken.isEmpty) throw StateError('T3 Token nicht konfiguriert.');
+    final projects = await _getJson('$base/api/projects', accessToken);
+    final providers = await _getJsonOrNull('$base/api/provider', accessToken);
+    final models = await _getJsonOrNull('$base/api/model', accessToken);
+    if (base != _endpointBase || accessToken != token) {
+      throw StateError('T3 settings changed during discovery; refresh again.');
+    }
     return T3ServerConfig(
       projects: _parseProjects(projects),
       providers: _parseProviders(providers),
@@ -754,45 +842,69 @@ class T3AgentService extends GetxService {
   /// Saves nothing; connects with the current Hive settings and reads the
   /// server configuration. Used by the settings "Test" button.
   Future<T3ServerConfig> testConnection() async {
-    if (isConnected.value) await disconnect();
+    if (isConnected.value || _connecting != null) {
+      await disconnect();
+      try {
+        await _connecting;
+      } catch (_) {}
+    }
     await connect();
     return fetchServerConfig();
   }
 
-  Future<dynamic> _getJson(String url) async {
-    final response = await _http.get(Uri.parse(url),
-        headers: {'Authorization': 'Bearer $token'}).timeout(_httpTimeout);
+  Future<http.Response> _requestWithoutRedirect(
+    String method,
+    String url, {
+    Map<String, String> headers = const {},
+    required Duration timeout,
+  }) {
+    final request = http.Request(method, Uri.parse(url))
+      ..followRedirects = false
+      ..headers.addAll(headers);
+    return _http.send(request).then(http.Response.fromStream).timeout(timeout);
+  }
+
+  Future<dynamic> _getJson(String url, String accessToken) async {
+    final response = await _requestWithoutRedirect(
+      'GET',
+      url,
+      headers: {'Authorization': 'Bearer $accessToken'},
+      timeout: _httpTimeout,
+    );
     if (response.statusCode != 200) {
       throw Exception('T3 ${Uri.parse(url).path}: HTTP ${response.statusCode}');
     }
     return jsonDecode(response.body);
   }
 
-  Future<dynamic> _getJsonOrNull(String url) async {
+  Future<dynamic> _getJsonOrNull(String url, String accessToken) async {
     try {
-      return await _getJson(url);
+      return await _getJson(url, accessToken);
     } catch (_) {
       return null;
     }
   }
 
   List<T3ProjectOption> _parseProjects(dynamic decoded) => _wireList(decoded)
-      .map((project) => T3ProjectOption(
-            id: project['id']?.toString() ?? '',
-            title:
-                project['title']?.toString() ?? project['id']?.toString() ?? '',
-            workspaceRoot: project['workspaceRoot']?.toString() ?? '',
-          ))
+      .map(
+        (project) => T3ProjectOption(
+          id: project['id']?.toString() ?? '',
+          title:
+              project['title']?.toString() ?? project['id']?.toString() ?? '',
+          workspaceRoot: project['workspaceRoot']?.toString() ?? '',
+        ),
+      )
       .where((project) => project.id.isNotEmpty)
       .toList();
 
   List<T3ProviderOption> _parseProviders(dynamic decoded) => _wireList(decoded)
-      .map((provider) => T3ProviderOption(
-            id: provider['id']?.toString() ?? '',
-            name: provider['name']?.toString() ??
-                provider['id']?.toString() ??
-                '',
-          ))
+      .map(
+        (provider) => T3ProviderOption(
+          id: provider['id']?.toString() ?? '',
+          name:
+              provider['name']?.toString() ?? provider['id']?.toString() ?? '',
+        ),
+      )
       .where((provider) => provider.id.isNotEmpty)
       .toList();
 
@@ -818,10 +930,13 @@ class T3AgentService extends GetxService {
       if (value is! Map) break;
       if (value['data'] != null) {
         value = value['data'];
-      } else if (value['projects'] is List) {
-        value = value['projects'];
       } else {
-        break;
+        final listKey = const ['projects', 'providers', 'models'].firstWhere(
+          (key) => value is Map && value[key] is List,
+          orElse: () => '',
+        );
+        if (listKey.isEmpty) break;
+        value = value[listKey];
       }
     }
     if (value is! List) return const [];
@@ -844,16 +959,23 @@ class T3AgentService extends GetxService {
     final cached = cachedThreadId;
     if (cached != null) {
       try {
-        final projection = await rpc
-            .request('orchestration.getThreadProjection', {'threadId': cached});
+        final projection = await rpc.request(
+          'orchestration.getThreadProjection',
+          {'threadId': cached},
+        );
         final thread = projection is Map ? projection['thread'] : null;
         final threadProject =
             thread is Map ? thread['projectId']?.toString() : null;
         final configured = projectId;
         // Reuse only a thread from the configured project.
-        if (configured.isEmpty ||
-            threadProject == null ||
-            threadProject == configured) {
+        final recordedMode = _hive.getSetting<String>(
+          AppConstants.keyT3ThreadRuntimeMode,
+        );
+        final actualMode = thread is Map
+            ? thread['runtimeMode']?.toString() ?? recordedMode
+            : recordedMode;
+        if ((configured.isEmpty || threadProject == configured) &&
+            actualMode == runtimeMode) {
           _applyProjection(cached, projection);
           return cached;
         }
@@ -862,12 +984,18 @@ class T3AgentService extends GetxService {
       }
     }
     final target = await _resolveLaunchTarget();
-    final result =
-        await rpc.request('orchestration.launchThread', _launchPayload(target));
+    final result = await rpc.request(
+      'orchestration.launchThread',
+      _launchPayload(target),
+    );
     final threadId =
         (result is Map ? result['threadId']?.toString() : null) ?? '';
     if (threadId.isNotEmpty) {
-      await _hive.setSetting(AppConstants.keyT3ThreadId, threadId);
+      await _hive.settingsBox.putAll({
+        AppConstants.keyT3ThreadId: threadId,
+        AppConstants.keyT3ThreadRuntimeMode: runtimeMode,
+        AppConstants.keyT3Sequence: 0,
+      });
     }
     return threadId;
   }
@@ -891,25 +1019,25 @@ class T3AgentService extends GetxService {
     }
     if (project.isEmpty) {
       throw StateError(
-          'T3: Kein Projekt konfiguriert. Bitte in den Einstellungen auswählen.');
+        'T3: Kein Projekt konfiguriert. Bitte in den Einstellungen auswählen.',
+      );
     }
     if (instance.isEmpty) {
       throw StateError(
-          'T3: Kein Provider konfiguriert. Bitte in den Einstellungen auswählen.');
+        'T3: Kein Provider konfiguriert. Bitte in den Einstellungen auswählen.',
+      );
     }
     if (model.isEmpty) {
       throw StateError(
-          'T3: Kein Modell konfiguriert. Bitte in den Einstellungen auswählen.');
+        'T3: Kein Modell konfiguriert. Bitte in den Einstellungen auswählen.',
+      );
     }
     return (projectId: project, providerInstanceId: instance, model: model);
   }
 
   Map<String, dynamic> _launchPayload(
-          ({
-            String projectId,
-            String providerInstanceId,
-            String model
-          }) target) =>
+    ({String projectId, String providerInstanceId, String model}) target,
+  ) =>
       {
         'commandId': 'free-localai-${DateTime.now().microsecondsSinceEpoch}',
         'projectId': target.projectId,
@@ -918,7 +1046,7 @@ class T3AgentService extends GetxService {
           'instanceId': target.providerInstanceId,
           'model': target.model,
         },
-        'runtimeMode': 'full-access',
+        'runtimeMode': runtimeMode,
         'interactionMode': 'default',
         'workspaceStrategy': {'type': 'root'},
       };

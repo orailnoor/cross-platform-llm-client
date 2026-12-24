@@ -26,6 +26,7 @@ import 'cluster_view.dart';
 import 'resources_view.dart';
 import 'log_view.dart';
 import 'debug_dashboard_view.dart';
+import 'tarkh_settings_view.dart';
 import '../core/haptics.dart';
 
 const _tabular = [FontFeature.tabularFigures()];
@@ -78,11 +79,21 @@ class SettingsView extends GetView<SettingsController> {
                   'tarkh' => 'Tarkh',
                   't3code' => 'T3 Code',
                   'agentmesh' => 'Agent Mesh',
+                  'mesh' => 'Mesh',
                   'system' => 'System AI',
                   _ => 'Cloud',
                 },
                 builder: (ctx) => _buildInferenceGroup(ctx),
               ),
+              if (PlatformCaps.current != 'web')
+                _navRow(
+                  context,
+                  icon: Icons.hub_rounded,
+                  title: 'Tarkh server',
+                  value: _tarkhServerSettingsSubtitle(),
+                  builder: (ctx) => const TarkhSettingsSection(),
+                  reactive: false,
+                ),
               _navRow(
                 context,
                 icon: Icons.terminal_rounded,
@@ -336,7 +347,22 @@ class SettingsView extends GetView<SettingsController> {
         : 'No host connected';
   }
 
+  String _tarkhServerSettingsSubtitle() {
+    TarkhEngine.settingsRevision.value;
+    final hive = Get.find<HiveService>();
+    final url =
+        (hive.getSetting<String>(AppConstants.keyTarkhServerUrl) ?? '').trim();
+    final selectedModel =
+        (hive.getSetting<String>(AppConstants.keyTarkhModelId) ?? '').trim();
+    return selectedModel.isNotEmpty
+        ? selectedModel
+        : url.isNotEmpty
+            ? url
+            : 'Not configured';
+  }
+
   String _tarkhInferenceSubtitle() {
+    TarkhEngine.settingsRevision.value;
     final loaded = TarkhEngine.loadedModelName.value;
     if (loaded.isNotEmpty) return 'Loaded · $loaded';
     final hive = Get.find<HiveService>();
@@ -930,7 +956,7 @@ class SettingsView extends GetView<SettingsController> {
     required String warning,
     String? displayValue,
     String? recommendedLabel,
-    final List<Widget>? below,
+    List<Widget>? below,
   }) {
     final t = AppTokens.of(context);
     final isOver = value > safeMax;
@@ -1253,6 +1279,8 @@ class _T3SettingsSectionState extends State<_T3SettingsSection> {
   late final TextEditingController _model;
   bool _showToken = false;
   bool _busy = false;
+  late String _runtimeMode;
+  String _draftEndpoint = '';
   T3ServerConfig? _config;
   String? _configError;
 
@@ -1277,7 +1305,11 @@ class _T3SettingsSectionState extends State<_T3SettingsSection> {
     _model = TextEditingController(
       text: _hive.getSetting<String>(AppConstants.keyT3ModelId) ?? '',
     );
-    WidgetsBinding.instance.addPostFrameCallback((_) => _autoStart());
+    _runtimeMode = _agent.runtimeMode;
+    _draftEndpoint = _endpointIdentity(_url.text);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) unawaited(_autoStart());
+    });
   }
 
   @override
@@ -1290,113 +1322,171 @@ class _T3SettingsSectionState extends State<_T3SettingsSection> {
     super.dispose();
   }
 
-  Future<void> _persist() async {
-    await _hive.setSetting(AppConstants.keyT3ServerUrl, _url.text.trim());
-    await _hive.setSetting(AppConstants.keyT3Token, _token.text.trim());
-    await _hive.setSetting(AppConstants.keyT3ProjectId, _project.text.trim());
-    await _hive.setSetting(
-      AppConstants.keyT3ProviderInstanceId,
-      _provider.text.trim(),
-    );
-    await _hive.setSetting(AppConstants.keyT3ModelId, _model.text.trim());
-    _agent.notifySettingsChanged();
-  }
-
-  Future<void> _refreshConfig({bool save = false}) async {
-    if (save) await _persist();
-    if (_url.text.trim().isEmpty || _token.text.trim().isEmpty) return;
+  static String _endpointIdentity(String value) {
     try {
-      final config = await _agent.fetchServerConfig();
-      if (!mounted) return;
-      setState(() {
-        _config = config;
-        _configError = null;
-      });
-    } catch (e) {
-      if (!mounted) return;
-      setState(() => _configError = '$e');
+      return T3AgentService.normalizeServerUrl(value);
+    } on FormatException {
+      return value.trim();
     }
   }
 
-  /// Connects (or searches when unconfigured) in the background as soon as
-  /// the page opens; nothing here blocks the UI.
-  Future<void> _autoStart() async {
-    if (!_agent.autoConnectEnabled) {
-      await _refreshConfig();
-      return;
-    }
-    if (_url.text.trim().isEmpty) {
-      await _searchNetwork(silent: true);
-      return;
-    }
-    if (_token.text.trim().isNotEmpty) {
-      unawaited(_agent.maybeAutoConnect());
-    }
-    await _refreshConfig();
+  void _onEndpointChanged(String value) {
+    final endpoint = _endpointIdentity(value);
+    if (endpoint == _draftEndpoint) return;
+    setState(() {
+      _draftEndpoint = endpoint;
+      // Do not silently carry credentials or launch IDs to another server.
+      _token.clear();
+      _project.clear();
+      _provider.clear();
+      _model.clear();
+      _config = null;
+      _configError = null;
+      _runtimeMode = 'approval-required';
+    });
   }
 
-  /// Searches the LAN, fills and saves the URL, then refreshes the server
-  /// lists and applies defaults for empty launch settings.
-  Future<void> _searchNetwork({bool silent = false}) async {
-    if (_agent.discoveryState.value == 'searching') return;
-    final found = await _agent.discoverServers();
-    if (!mounted) return;
-    if (found.isEmpty) {
-      if (!silent) {
-        showToast('T3 Code', 'No T3 Code server found on this network.',
-            tone: ToastTone.warning);
-      }
-      return;
-    }
-    setState(() => _url.text = found.first);
-    await _persist();
-    if (_token.text.trim().isNotEmpty) {
-      unawaited(_agent.maybeAutoConnect());
-    }
-    await _refreshConfig();
-    if (!mounted) return;
-    final config = _config;
-    if (config != null) {
-      setState(() => _applyDefaults(config));
-      await _persist();
-    }
-    if (!silent) {
-      showToast('T3 Code', 'Found server at ${found.first}',
-          tone: ToastTone.success);
-    }
+  void _useDiscoveredServer(String url) {
+    _url.text = url;
+    _onEndpointChanged(url);
   }
 
-  Future<void> _test() async {
-    if (_busy) return;
+  Future<void> _persist() async {
+    final url = T3AgentService.normalizeServerUrl(_url.text);
+    if (_runtimeMode == 'full-access' &&
+        (_agent.runtimeMode != 'full-access' ||
+            url != _endpointIdentity(_agent.serverUrl) ||
+            _token.text.trim() != _agent.token)) {
+      final allow = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Allow full access?'),
+          content: const Text(
+            'T3 Code will run without the normal sandbox and approval checks. '
+            'Use this only for a trusted server and project.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('Allow full access'),
+            ),
+          ],
+        ),
+      );
+      if (allow != true) throw StateError('Full access was not approved.');
+    }
+    await _agent.saveConnectionSettings(
+      url: url,
+      accessToken: _token.text,
+      project: _project.text,
+      provider: _provider.text,
+      model: _model.text,
+      mode: _runtimeMode,
+    );
+    _url.text = url;
+    _draftEndpoint = url;
+  }
+
+  Future<void> _runOperation(Future<void> Function() run) async {
+    if (_busy || !mounted) return;
     FocusScope.of(context).unfocus();
     setState(() {
       _busy = true;
       _configError = null;
     });
     try {
-      await _persist();
-      final config = await _agent.testConnection();
-      if (!mounted) return;
-      setState(() {
-        _config = config;
-        _applyDefaults(config);
-      });
-      await _persist();
-      if (!mounted) return;
-      showToast(
-        'T3 Code',
-        'Connected · ${config.projects.length} projects, '
-            '${config.models.length} models',
-        tone: ToastTone.success,
-      );
+      await run();
     } catch (e) {
       if (!mounted) return;
-      setState(() => _configError = '$e');
-      showToast('T3 Code', 'Connection failed: $e', tone: ToastTone.error);
+      setState(() {
+        _configError = '$e';
+        _config = null;
+      });
     } finally {
       if (mounted) setState(() => _busy = false);
     }
   }
+
+  Future<void> _refreshConfig({bool save = false}) => _runOperation(() async {
+        if (save) await _persist();
+        if (_url.text.trim().isEmpty || _token.text.trim().isEmpty) {
+          if (save) throw StateError('Enter the server URL and access token.');
+          return;
+        }
+        final config = await _agent.fetchServerConfig();
+        if (!mounted) return;
+        setState(() {
+          _config = config;
+          _applyDefaults(config);
+        });
+      });
+
+  /// Auto-discovery only updates the list of possible addresses. It never
+  /// changes settings or sends an existing token to a discovered device.
+  Future<void> _autoStart() async {
+    if (!_agent.autoConnectEnabled) return;
+    if (_url.text.trim().isEmpty) {
+      await _searchNetwork(silent: true);
+      return;
+    }
+    if (_token.text.trim().isNotEmpty) {
+      unawaited(_agent.maybeAutoConnect());
+      await _refreshConfig();
+    }
+  }
+
+  Future<void> _searchNetwork({bool silent = false}) async {
+    if (_agent.discoveryState.value == 'searching' || _busy) return;
+    await _runOperation(() async {
+      final found = await _agent.discoverServers();
+      if (!mounted || silent) return;
+      if (found.isEmpty) {
+        showToast(
+          'T3 Code',
+          'No possible T3 server found on this network.',
+          tone: ToastTone.warning,
+        );
+      } else {
+        showToast(
+          'T3 Code',
+          'Choose a server below before sending a token.',
+          tone: ToastTone.success,
+        );
+      }
+    });
+  }
+
+  Future<void> _test() => _runOperation(() async {
+        if (_url.text.trim().isEmpty || _token.text.trim().isEmpty) {
+          throw StateError('Enter the server URL and access token.');
+        }
+        await _persist();
+        final config = await _agent.testConnection();
+        if (!mounted) return;
+        setState(() {
+          _config = config;
+          _applyDefaults(config);
+        });
+        await _persist();
+        if (!mounted) return;
+        showToast(
+          'T3 Code',
+          'Connected · ${config.projects.length} projects, '
+              '${config.models.length} models',
+          tone: ToastTone.success,
+        );
+      });
+
+  Future<void> _save() => _runOperation(() async {
+        await _persist();
+        if (!mounted) return;
+        unawaited(_agent.maybeAutoConnect());
+        showToast('Saved', 'T3 Code settings saved', tone: ToastTone.success);
+      });
 
   void _applyDefaults(T3ServerConfig config) {
     if (_project.text.trim().isEmpty && config.projects.isNotEmpty) {
@@ -1428,9 +1518,14 @@ class _T3SettingsSectionState extends State<_T3SettingsSection> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Obx(() {
-          final connected = _agent.isConnected.value;
-          final resuming = _agent.status.value == 'resuming';
-          final label = connected
+          final draftChanged =
+              _endpointIdentity(_url.text) != _endpointIdentity(_agent.serverUrl) ||
+                  _token.text.trim() != _agent.token;
+          final connected = !draftChanged && _agent.isConnected.value;
+          final resuming = !draftChanged && _agent.status.value == 'resuming';
+          final label = draftChanged
+              ? 'Unsaved connection changes'
+              : connected
               ? 'Connected'
               : resuming
                   ? 'Connecting…'
@@ -1492,7 +1587,7 @@ class _T3SettingsSectionState extends State<_T3SettingsSection> {
                         Text('Auto-connect', style: t.bodyStrong),
                         const SizedBox(height: 2),
                         Text(
-                          'Find and connect to the server in the background.',
+                          'Reconnect to the saved server. LAN results require your selection.',
                           style: t.small,
                         ),
                       ],
@@ -1500,10 +1595,12 @@ class _T3SettingsSectionState extends State<_T3SettingsSection> {
                   ),
                   Switch(
                     value: _agent.autoConnectEnabled,
-                    onChanged: (value) async {
-                      await _agent.setAutoConnect(value);
-                      if (mounted) setState(() {});
-                    },
+                    onChanged: _busy
+                        ? null
+                        : (value) async {
+                            await _agent.setAutoConnect(value);
+                            if (mounted) setState(() {});
+                          },
                   ),
                 ],
               ),
@@ -1513,6 +1610,8 @@ class _T3SettingsSectionState extends State<_T3SettingsSection> {
                 helper: 'The T3 Code server, e.g. http://192.168.1.149:3773',
                 child: TextField(
                   controller: _url,
+                  enabled: !_busy,
+                  onChanged: _onEndpointChanged,
                   keyboardType: TextInputType.url,
                   autocorrect: false,
                   decoration: appInputDecoration(
@@ -1521,28 +1620,52 @@ class _T3SettingsSectionState extends State<_T3SettingsSection> {
                   ),
                 ),
               ),
+              const SizedBox(height: 8),
+              if (_url.text.trim().isNotEmpty &&
+                  !_url.text.trim().toLowerCase().startsWith('https://'))
+                AppNotice(
+                  'HTTP is not encrypted. Use a trusted local network or HTTPS/VPN for remote access.',
+                  icon: Icons.warning_amber_rounded,
+                  color: t.orange,
+                ),
               const SizedBox(height: 10),
               Obx(() {
                 final state = _agent.discoveryState.value;
                 final found = _agent.discoveredServers;
                 final searching = state == 'searching';
                 final text = searching
-                    ? 'Searching this network for a T3 server…'
+                    ? 'Searching this network for possible T3 servers…'
                     : state == 'found' && found.isNotEmpty
-                        ? 'Found: ${found.first}'
+                        ? 'Possible servers (not authenticated yet):'
                         : state == 'none'
-                            ? 'No T3 Code server found on this network.'
+                            ? 'No possible T3 Code server found on this network.'
                             : 'Scans Wi-Fi, LAN and Tailscale on port '
                                 '${T3AgentService.defaultPort}.';
-                return Row(
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    Expanded(child: Text(text, style: t.small)),
-                    const SizedBox(width: 12),
-                    PillButton(
-                      label: searching ? 'Searching…' : 'Search the network',
-                      icon: Icons.wifi_find_rounded,
-                      onPressed: searching ? null : () => _searchNetwork(),
+                    Text(text, style: t.small),
+                    const SizedBox(height: 8),
+                    Align(
+                      alignment: Alignment.centerRight,
+                      child: PillButton(
+                        label: searching ? 'Searching…' : 'Search the network',
+                        icon: Icons.wifi_find_rounded,
+                        onPressed:
+                            searching || _busy ? null : () => _searchNetwork(),
+                      ),
                     ),
+                    for (final url in found)
+                      ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        title: Text(url),
+                        trailing: TextButton(
+                          onPressed:
+                              _busy ? null : () => _useDiscoveredServer(url),
+                          child: const Text('Use address'),
+                        ),
+                      ),
                   ],
                 );
               }),
@@ -1552,6 +1675,11 @@ class _T3SettingsSectionState extends State<_T3SettingsSection> {
                 helper: 'Bearer token from the T3 Code server.',
                 child: TextField(
                   controller: _token,
+                  enabled: !_busy,
+                  onChanged: (_) => setState(() {
+                    _config = null;
+                    _configError = null;
+                  }),
                   obscureText: !_showToken,
                   autocorrect: false,
                   enableSuggestions: false,
@@ -1605,6 +1733,34 @@ class _T3SettingsSectionState extends State<_T3SettingsSection> {
                     (id: model.selectionId, label: model.name),
                 ],
               ),
+              const SizedBox(height: 14),
+              AppField(
+                label: 'Execution permissions',
+                helper: _runtimeMode == 'full-access'
+                    ? 'Risk: command and file access are not sandboxed.'
+                    : 'Supervised mode. Approve requested actions in the T3 Code interface.',
+                child: DropdownButtonFormField<String>(
+                  initialValue: _runtimeMode,
+                  isExpanded: true,
+                  decoration: appInputDecoration(context),
+                  items: const [
+                    DropdownMenuItem(
+                      value: 'approval-required',
+                      child: Text('Supervised (recommended)'),
+                    ),
+                    DropdownMenuItem(
+                      value: 'full-access',
+                      child: Text('Full access'),
+                    ),
+                  ],
+                  onChanged: _busy
+                      ? null
+                      : (value) {
+                          if (value != null)
+                            setState(() => _runtimeMode = value);
+                        },
+                ),
+              ),
               const SizedBox(height: 16),
               Row(
                 children: [
@@ -1637,15 +1793,7 @@ class _T3SettingsSectionState extends State<_T3SettingsSection> {
               PillButton(
                 label: 'Save',
                 primary: true,
-                onPressed: () async {
-                  FocusScope.of(context).unfocus();
-                  await _persist();
-                  showToast(
-                    'Saved',
-                    'T3 Code settings saved',
-                    tone: ToastTone.success,
-                  );
-                },
+                onPressed: _busy ? null : _save,
               ),
             ],
           ),
@@ -1663,7 +1811,9 @@ class _T3SettingsSectionState extends State<_T3SettingsSection> {
   }) {
     final t = AppTokens.of(context);
     final current = controller.text.trim();
-    final hasCurrent = options.any((option) => option.id == current);
+    // A provider can report duplicate IDs; Flutter requires unique values.
+    final unique = {for (final option in options) option.id: option};
+    final hasCurrent = unique.containsKey(current);
     return AppField(
       label: label,
       helper: options.isEmpty
@@ -1674,6 +1824,7 @@ class _T3SettingsSectionState extends State<_T3SettingsSection> {
         children: [
           TextField(
             controller: controller,
+            enabled: !_busy,
             autocorrect: false,
             decoration: appInputDecoration(context, hint: hint),
             onChanged: (_) => setState(() {}),
@@ -1690,7 +1841,7 @@ class _T3SettingsSectionState extends State<_T3SettingsSection> {
               style: t.body,
               decoration: appInputDecoration(context, hint: 'From server'),
               items: [
-                for (final option in options)
+                for (final option in unique.values)
                   DropdownMenuItem(
                     value: option.id,
                     child: Text(
@@ -1699,10 +1850,15 @@ class _T3SettingsSectionState extends State<_T3SettingsSection> {
                     ),
                   ),
               ],
-              onChanged: (value) {
-                if (value == null) return;
-                setState(() => controller.text = value);
-              },
+              onChanged: _busy
+                  ? null
+                  : (value) {
+                      if (value == null) return;
+                      setState(() {
+                        controller.text = value;
+                        if (identical(controller, _provider)) _model.clear();
+                      });
+                    },
             ),
           ],
         ],

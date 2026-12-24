@@ -439,10 +439,14 @@ void main() {
 
   group('LAN discovery', () {
     test('normalizeServerUrl assumes http and trims trailing slashes', () {
-      expect(T3AgentService.normalizeServerUrl(' 192.168.1.5:3773/ '),
-          'http://192.168.1.5:3773');
-      expect(T3AgentService.normalizeServerUrl('https://t3.example/base/'),
-          'https://t3.example/base');
+      expect(
+        T3AgentService.normalizeServerUrl(' 192.168.1.5:3773/ '),
+        'http://192.168.1.5:3773',
+      );
+      expect(
+        T3AgentService.normalizeServerUrl('https://t3.example/base/'),
+        'https://t3.example/base',
+      );
       expect(T3AgentService.normalizeServerUrl(''), '');
     });
 
@@ -466,36 +470,41 @@ void main() {
       expect(candidates.toSet().length, candidates.length);
     });
 
-    test('discoverServers probes the subnet and stops at the first hit',
-        () async {
-      await hive.setSetting(AppConstants.keyT3ServerUrl, '');
-      final probed = <String>[];
-      final service = T3AgentService(
-        connectSocket: (url) async => FakeT3WsChannel(),
-        startAutomatically: false,
-        httpClient: MockClient((request) async {
-          probed.add(request.url.toString());
-          return request.url.host == '192.168.1.5'
-              ? http.Response('ok', 200)
-              : http.Response('no', 404);
-        }),
-      );
-      Get.put(service);
+    test(
+      'discoverServers probes the subnet and stops at the first hit',
+      () async {
+        await hive.setSetting(AppConstants.keyT3ServerUrl, '');
+        final probed = <String>[];
+        final service = T3AgentService(
+          connectSocket: (url) async => FakeT3WsChannel(),
+          startAutomatically: false,
+          httpClient: MockClient((request) async {
+            probed.add(request.url.toString());
+            return request.url.host == '192.168.1.5'
+                ? http.Response('ok', 200)
+                : http.Response('no', 404);
+          }),
+        );
+        Get.put(service);
 
-      final found =
-          await service.discoverServers(localAddresses: const ['192.168.1.42']);
+        final found = await service.discoverServers(
+          localAddresses: const ['192.168.1.42'],
+        );
 
-      expect(found, ['http://192.168.1.5:3773']);
-      expect(probed, contains('http://127.0.0.1:3773/'));
-      expect(probed, contains('http://192.168.1.5:3773/'));
-      expect(probed, isNot(contains('http://192.168.1.254:3773/')));
-      expect(service.discoveryState.value, 'found');
-      expect(service.discoveredServers, ['http://192.168.1.5:3773']);
-    });
+        expect(found, ['http://192.168.1.5:3773']);
+        expect(probed, contains('http://127.0.0.1:3773/'));
+        expect(probed, contains('http://192.168.1.5:3773/'));
+        expect(probed, isNot(contains('http://192.168.1.254:3773/')));
+        expect(service.discoveryState.value, 'found');
+        expect(service.discoveredServers, ['http://192.168.1.5:3773']);
+      },
+    );
 
     test('the saved URL is probed before the subnet scan', () async {
       await hive.setSetting(
-          AppConstants.keyT3ServerUrl, 'http://10.1.2.3:3773/');
+        AppConstants.keyT3ServerUrl,
+        'http://10.1.2.3:3773/',
+      );
       final probed = <String>[];
       final service = T3AgentService(
         connectSocket: (url) async => FakeT3WsChannel(),
@@ -509,33 +518,48 @@ void main() {
       );
       Get.put(service);
 
-      final found =
-          await service.discoverServers(localAddresses: const ['192.168.1.42']);
+      final found = await service.discoverServers(
+        localAddresses: const ['192.168.1.42'],
+      );
 
       expect(found, ['http://10.1.2.3:3773']);
       expect(probed, ['http://10.1.2.3:3773/']);
     });
 
-    test('discoverAndSave stores the found server URL', () async {
-      await hive.setSetting(AppConstants.keyT3ServerUrl, '');
-      final service = T3AgentService(
-        connectSocket: (url) async => FakeT3WsChannel(),
-        startAutomatically: false,
-        httpClient: MockClient((request) async {
-          return request.url.host == '192.168.1.5'
-              ? http.Response('ok', 200)
-              : http.Response('no', 404);
-        }),
-      );
-      Get.put(service);
+    test(
+      'discovery never persists an unverified endpoint or sends a token',
+      () async {
+        await hive.setSetting(AppConstants.keyT3ServerUrl, '');
+        final requests = <http.Request>[];
+        final service = T3AgentService(
+          connectSocket: (url) async => FakeT3WsChannel(),
+          startAutomatically: false,
+          httpClient: MockClient((request) async {
+            requests.add(request);
+            return request.url.host == '192.168.1.5'
+                ? http.Response('ok', 200)
+                : http.Response('no', 404);
+          }),
+        );
+        Get.put(service);
 
-      final saved =
-          await service.discoverAndSave(localAddresses: const ['192.168.1.42']);
+        final found = await service.discoverServers(
+          localAddresses: const ['192.168.1.42'],
+        );
 
-      expect(saved, 'http://192.168.1.5:3773');
-      expect(hive.getSetting<String>(AppConstants.keyT3ServerUrl),
-          'http://192.168.1.5:3773');
-    });
+        expect(found, ['http://192.168.1.5:3773']);
+        expect(hive.getSetting<String>(AppConstants.keyT3ServerUrl), '');
+        expect(requests, isNotEmpty);
+        expect(
+          requests.every(
+            (request) =>
+                !request.headers.containsKey('authorization') &&
+                !request.followRedirects,
+          ),
+          isTrue,
+        );
+      },
+    );
   });
 
   group('auto-connect', () {
@@ -579,72 +603,144 @@ void main() {
       expect(service.isConnected.value, isTrue);
     });
 
-    test('switching the inference mode to T3 connects in the background',
-        () async {
-      await hive.setSetting(AppConstants.keyT3ServerUrl, '');
-      final channels = <FakeT3WsChannel>[];
-      final service = T3AgentService(
-        connectSocket: (url) async {
-          final channel = FakeT3WsChannel();
-          channels.add(channel);
-          return channel;
-        },
-        httpClient: MockClient((request) async {
-          if (request.url.path.contains('/api/auth/websocket-ticket')) {
+    test(
+      'switching inference to an unconfigured T3 only suggests a server',
+      () async {
+        await hive.setSetting(AppConstants.keyT3ServerUrl, '');
+        final channels = <FakeT3WsChannel>[];
+        final service = T3AgentService(
+          connectSocket: (url) async {
+            final channel = FakeT3WsChannel();
+            channels.add(channel);
+            return channel;
+          },
+          httpClient: MockClient((request) async {
+            expect(request.headers.containsKey('authorization'), isFalse);
+            expect(request.followRedirects, isFalse);
+            return request.url.host == '127.0.0.1'
+                ? http.Response('ok', 200)
+                : http.Response('no', 404);
+          }),
+        );
+        Get.put(service);
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        expect(channels, isEmpty);
+
+        await hive.setSetting(AppConstants.keyInferenceMode, 't3code');
+        await Future<void>.delayed(const Duration(milliseconds: 200));
+
+        expect(channels, isEmpty);
+        expect(service.isConnected.value, isFalse);
+        expect(service.discoveredServers, ['http://127.0.0.1:3773']);
+        expect(hive.getSetting<String>(AppConstants.keyT3ServerUrl), '');
+      },
+    );
+
+    test(
+      'saving another endpoint closes socket and clears the cached thread',
+      () async {
+        final requests = <http.Request>[];
+        final socketUrls = <Uri>[];
+        final service = T3AgentService(
+          connectSocket: (url) async {
+            socketUrls.add(url);
+            return FakeT3WsChannel();
+          },
+          startAutomatically: false,
+          httpClient: MockClient((request) async {
+            requests.add(request);
             return http.Response(jsonEncode({'ticket': 'test-ticket'}), 200);
-          }
-          return request.url.host == '127.0.0.1'
-              ? http.Response('ok', 200)
-              : http.Response('no', 404);
-        }),
-      );
-      Get.put(service);
-      await Future<void>.delayed(const Duration(milliseconds: 20));
-      expect(channels, isEmpty);
+          }),
+        );
+        Get.put(service);
+        await hive.setSetting(AppConstants.keyT3ThreadId, 'old-thread');
+        await hive.setSetting(AppConstants.keyT3Sequence, 42);
+        await service.connect();
+        expect(service.isConnected.value, isTrue);
 
-      await hive.setSetting(AppConstants.keyInferenceMode, 't3code');
-      await Future<void>.delayed(const Duration(milliseconds: 200));
+        await service.saveConnectionSettings(
+          url: 'https://trusted.example/t3/',
+          accessToken: 'replacement',
+          project: 'p2',
+          provider: 'new-provider',
+          model: 'new-model',
+          mode: 'approval-required',
+        );
+        expect(service.isConnected.value, isFalse);
+        expect(service.cachedThreadId, isNull);
+        expect(service.cachedSequence, 0);
+        await service.connect();
+        expect(socketUrls.last.host, 'trusted.example');
+        expect(socketUrls.last.scheme, 'wss');
+        expect(requests.last.headers['authorization'], 'Bearer replacement');
+        expect(requests.every((request) => !request.followRedirects), isTrue);
+        expect(
+          requests
+              .where((request) => request.url.host == 'trusted.example')
+              .every(
+                (request) =>
+                    request.headers['authorization'] == 'Bearer replacement',
+              ),
+          isTrue,
+        );
+      },
+    );
 
-      expect(channels, hasLength(1));
-      expect(service.isConnected.value, isTrue);
-      expect(hive.getSetting<String>(AppConstants.keyT3ServerUrl),
-          'http://127.0.0.1:3773');
-    });
+    test(
+      'launch defaults to supervised and discards legacy permission cache',
+      () async {
+        final channels = <FakeT3WsChannel>[];
+        final service = createService(channels);
+        await service.connect();
+        expect(service.runtimeMode, 'approval-required');
+        final pending = service.openThread();
+        await Future<void>.delayed(Duration.zero);
+        final launch = channels.single.requests().single;
+        expect(launch['tag'], 'orchestration.launchThread');
+        expect((launch['payload'] as Map)['runtimeMode'], 'approval-required');
+        final failed = expectLater(pending, throwsA(isA<StateError>()));
+        await service.disconnect();
+        await failed;
+      },
+    );
   });
 
   group('server defaults', () {
-    test('ensureLaunchDefaults fills empty launch settings from the server',
-        () async {
-      for (final key in [
-        AppConstants.keyT3ProjectId,
-        AppConstants.keyT3ProviderInstanceId,
-        AppConstants.keyT3ModelId,
-      ]) {
-        await hive.setSetting(key, '');
-      }
-      final service = T3AgentService(
-        connectSocket: (url) async => FakeT3WsChannel(),
-        startAutomatically: false,
-        httpClient: MockClient((request) async {
-          switch (request.url.path) {
-            case '/api/projects':
-              return http.Response(
+    test(
+      'ensureLaunchDefaults fills empty launch settings from the server',
+      () async {
+        for (final key in [
+          AppConstants.keyT3ProjectId,
+          AppConstants.keyT3ProviderInstanceId,
+          AppConstants.keyT3ModelId,
+        ]) {
+          await hive.setSetting(key, '');
+        }
+        final service = T3AgentService(
+          connectSocket: (url) async => FakeT3WsChannel(),
+          startAutomatically: false,
+          httpClient: MockClient((request) async {
+            switch (request.url.path) {
+              case '/api/projects':
+                return http.Response(
                   jsonEncode({
                     'projects': [
                       {'id': 'project-1', 'title': 'Project 1'},
                     ],
                   }),
-                  200);
-            case '/api/provider':
-              return http.Response(
+                  200,
+                );
+              case '/api/provider':
+                return http.Response(
                   jsonEncode({
                     'data': [
                       {'id': 'opencode', 'name': 'OpenCode'},
                     ],
                   }),
-                  200);
-            case '/api/model':
-              return http.Response(
+                  200,
+                );
+              case '/api/model':
+                return http.Response(
                   jsonEncode({
                     'data': [
                       {
@@ -655,21 +751,30 @@ void main() {
                       },
                     ],
                   }),
-                  200);
-          }
-          return http.Response('{}', 404);
-        }),
-      );
-      Get.put(service);
+                  200,
+                );
+            }
+            return http.Response('{}', 404);
+          }),
+        );
+        Get.put(service);
 
-      final config = await service.ensureLaunchDefaults();
+        final config = await service.ensureLaunchDefaults();
 
-      expect(config, isNotNull);
-      expect(hive.getSetting<String>(AppConstants.keyT3ProjectId), 'project-1');
-      expect(hive.getSetting<String>(AppConstants.keyT3ProviderInstanceId),
-          'opencode');
-      expect(hive.getSetting<String>(AppConstants.keyT3ModelId),
-          'opencode/model-1');
-    });
+        expect(config, isNotNull);
+        expect(
+          hive.getSetting<String>(AppConstants.keyT3ProjectId),
+          'project-1',
+        );
+        expect(
+          hive.getSetting<String>(AppConstants.keyT3ProviderInstanceId),
+          'opencode',
+        );
+        expect(
+          hive.getSetting<String>(AppConstants.keyT3ModelId),
+          'opencode/model-1',
+        );
+      },
+    );
   });
 }
