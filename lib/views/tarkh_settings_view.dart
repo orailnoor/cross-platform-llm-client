@@ -84,8 +84,9 @@ class _TarkhSettingsSectionState extends State<TarkhSettingsSection> {
 
   String _requireEndpoint() {
     final result = normalizeServerEndpoint(_url.text, stripOpenAiSuffix: true);
-    if (result.isEmpty)
+    if (result.isEmpty) {
       throw const FormatException('Enter the Tarkh server URL.');
+    }
     return result;
   }
 
@@ -118,6 +119,10 @@ class _TarkhSettingsSectionState extends State<TarkhSettingsSection> {
         final endpoint = _requireEndpoint();
         final apiKey = _key.text.trim();
         final engine = TarkhEngine(baseUrl: endpoint, apiKey: apiKey);
+        setState(() {
+          _models = [];
+          _loaded = false;
+        });
         final names = (await engine.models()).toSet().toList()..sort();
         final status = await engine.checkAvailability();
         if (!mounted) return;
@@ -161,8 +166,9 @@ class _TarkhSettingsSectionState extends State<TarkhSettingsSection> {
           );
         }
         if (activate) {
-          if (model.isEmpty)
+          if (model.isEmpty) {
             throw const FormatException('Choose or enter a model ID.');
+          }
           if (_loaded == false ||
               (_models.isNotEmpty && !_models.contains(model))) {
             throw StateError(
@@ -338,8 +344,9 @@ class _TarkhSettingsSectionState extends State<TarkhSettingsSection> {
                   onChanged: _busy
                       ? null
                       : (value) {
-                          if (value != null)
+                          if (value != null) {
                             setState(() => _model.text = value);
+                          }
                         },
                 ),
                 const SizedBox(height: 8),

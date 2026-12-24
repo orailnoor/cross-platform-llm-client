@@ -1535,7 +1535,7 @@ class _T3SettingsSectionState extends State<_T3SettingsSection> {
               : resuming
                   ? t.orange
                   : t.muted;
-          final error = _agent.lastError.value;
+          final error = draftChanged ? '' : _agent.lastError.value;
           return Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
@@ -1554,7 +1554,7 @@ class _T3SettingsSectionState extends State<_T3SettingsSection> {
                     const SizedBox(width: 8),
                     Expanded(child: Text(label, style: t.bodyStrong)),
                     PillButton(
-                      label: _busy ? 'Testing…' : 'Test',
+                      label: _busy ? 'Testing…' : 'Save & test',
                       primary: true,
                       onPressed: _busy ? null : _test,
                     ),
@@ -1756,8 +1756,9 @@ class _T3SettingsSectionState extends State<_T3SettingsSection> {
                   onChanged: _busy
                       ? null
                       : (value) {
-                          if (value != null)
+                          if (value != null) {
                             setState(() => _runtimeMode = value);
+                          }
                         },
                 ),
               ),
@@ -1776,7 +1777,7 @@ class _T3SettingsSectionState extends State<_T3SettingsSection> {
                   ),
                   const SizedBox(width: 12),
                   PillButton(
-                    label: 'Refresh',
+                    label: 'Save & refresh',
                     onPressed: _busy ? null : () => _refreshConfig(save: true),
                   ),
                 ],

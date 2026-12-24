@@ -693,9 +693,28 @@ void main() {
         final service = createService(channels);
         await service.connect();
         expect(service.runtimeMode, 'approval-required');
+        await hive.setSetting(AppConstants.keyT3ThreadId, 'legacy-thread');
         final pending = service.openThread();
         await Future<void>.delayed(Duration.zero);
-        final launch = channels.single.requests().single;
+        final channel = channels.single;
+        final projection = channel.requests().single;
+        expect(projection['tag'], 'orchestration.getThreadProjection');
+        channel.receive(jsonEncode({
+          '_tag': 'Exit',
+          'requestId': projection['id'],
+          'exit': {
+            '_tag': 'Success',
+            'value': {
+              'thread': {
+                'id': 'legacy-thread',
+                'projectId': 'project-1',
+                'runtimeMode': 'full-access',
+              },
+            },
+          },
+        }));
+        await Future<void>.delayed(Duration.zero);
+        final launch = channel.requests().last;
         expect(launch['tag'], 'orchestration.launchThread');
         expect((launch['payload'] as Map)['runtimeMode'], 'approval-required');
         final failed = expectLater(pending, throwsA(isA<StateError>()));
