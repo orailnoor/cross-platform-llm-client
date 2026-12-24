@@ -12,6 +12,7 @@ import '../services/hive_service.dart';
 import '../services/inference_service.dart';
 import '../services/cluster_service.dart';
 import '../services/openai_server_service.dart';
+import '../services/system_ai_service.dart';
 
 class ServerController extends GetxController {
   final HiveService _hive = Get.find<HiveService>();
@@ -56,6 +57,15 @@ class ServerController extends GetxController {
 
   bool get hasLocalModel => inference.isModelLoaded.value;
 
+  /// The platform's built-in model (Gemini Nano / Apple Intelligence) can
+  /// also serve the API, so the server may start without a loaded GGUF.
+  bool get hasSystemModel {
+    if (!Get.isRegistered<SystemAiService>()) return false;
+    final service = Get.find<SystemAiService>();
+    return service.isSupportedPlatform &&
+        (service.availability.value?.available ?? false);
+  }
+
   String get modelName => inference.loadedModelName.value.isEmpty
       ? 'No model loaded'
       : inference.loadedModelName.value;
@@ -71,7 +81,7 @@ class ServerController extends GetxController {
   Future<void> startServer() async {
     if (isRunning.value || isStarting.value) return;
     lastError.value = null;
-    if (!hasLocalModel) {
+    if (!hasLocalModel && !hasSystemModel) {
       lastError.value = 'Load a local GGUF or LiteRT-LM model first.';
       showToast('Server not started', lastError.value!,
           tone: ToastTone.warning);

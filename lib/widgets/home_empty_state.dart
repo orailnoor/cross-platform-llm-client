@@ -8,7 +8,14 @@ import '../controllers/settings_controller.dart';
 import '../ffi/sd_ffi_bindings.dart';
 import '../services/cluster_service.dart';
 import '../services/inference_service.dart';
+import '../services/system_ai_service.dart';
 import '../services/local_image_service.dart';
+import '../services/runtimes/engines/tarkh_engine.dart';
+import '../services/hive_service.dart';
+import '../services/t3_agent_service.dart';
+import '../services/agent_mesh_service.dart';
+import '../services/mesh_service.dart';
+import '../core/constants.dart';
 import '../core/haptics.dart';
 
 /// Landing screen shown in the Chat tab before the first message is sent.
@@ -233,11 +240,24 @@ String providerLabel(SettingsController s) {
 }
 
 String _prettyModel(String name) => name.replaceAll(
-    RegExp(r'\.(gguf|litertlm|task|bin)$', caseSensitive: false), '');
+    RegExp(r'\.(gguf|litertlm|tarkh|pack|task|bin)$', caseSensitive: false),
+    '');
 
 // ── Model card ──────────────────────────────────────────────────────────
 
-enum _ModelState { noModels, idle, loading, readyText, readyImage, cloud }
+enum _ModelState {
+  noModels,
+  idle,
+  loading,
+  readyText,
+  readyImage,
+  cloud,
+  system,
+  tarkh,
+  t3code,
+  agentmesh,
+  mesh,
+}
 
 class _ModelCard extends StatelessWidget {
   final _HomeTokens t;
@@ -246,6 +266,11 @@ class _ModelCard extends StatelessWidget {
   void _openModels() {
     Haptics.selectionClick();
     Get.find<HomeController>().changeTab(1);
+  }
+
+  void _openSettings() {
+    Haptics.selectionClick();
+    Get.find<HomeController>().changeTab(3);
   }
 
   @override
@@ -257,7 +282,17 @@ class _ModelCard extends StatelessWidget {
       final img = Get.find<LocalImageService>();
 
       final _ModelState state;
-      if (settings.inferenceMode.value != 'local') {
+      if (settings.inferenceMode.value == 'system') {
+        state = _ModelState.system;
+      } else if (settings.inferenceMode.value == 'tarkh') {
+        state = _ModelState.tarkh;
+      } else if (settings.inferenceMode.value == 't3code') {
+        state = _ModelState.t3code;
+      } else if (settings.inferenceMode.value == 'agentmesh') {
+        state = _ModelState.agentmesh;
+      } else if (settings.inferenceMode.value == 'mesh') {
+        state = _ModelState.mesh;
+      } else if (settings.inferenceMode.value != 'local') {
         state = _ModelState.cloud;
       } else if (inf.isLoadingModel.value) {
         state = _ModelState.loading;
@@ -278,6 +313,16 @@ class _ModelCard extends StatelessWidget {
       Widget? action;
 
       switch (state) {
+        case _ModelState.system:
+          final systemAi = Get.find<SystemAiService>();
+          final availability = systemAi.availability.value;
+          final ready = availability?.available == true;
+          icon = Icons.auto_awesome_rounded;
+          title = systemAi.platformEngineName;
+          meta = ready
+              ? 'On-device · Ready'
+              : (availability?.label ?? 'Checking availability…');
+          dot = ready ? t.green : t.orange;
         case _ModelState.cloud:
           final m = settings.selectedCloudModelName;
           icon = Icons.cloud_outlined;
@@ -285,6 +330,58 @@ class _ModelCard extends StatelessWidget {
           meta = providerLabel(settings);
           dot = t.accent;
           action = _ActionChip(t: t, label: 'Change', onTap: _openModels);
+        case _ModelState.tarkh:
+          TarkhEngine.settingsRevision.value;
+          final loaded = TarkhEngine.loadedModelName.value;
+          final local = TarkhEngine.localServerUrl.value.isNotEmpty;
+          final hive = Get.find<HiveService>();
+          final server = (hive.getSetting<String>(AppConstants.keyTarkhServerUrl)
+              ?? '').trim();
+          final model = (hive.getSetting<String>(AppConstants.keyTarkhModelId)
+              ?? '').trim();
+          icon = Icons.hub_rounded;
+          title = local && loaded.isNotEmpty ? _prettyModel(loaded)
+              : model.isNotEmpty ? _prettyModel(model) : 'Tarkh';
+          meta = local ? 'Tarkh · On-device'
+              : server.isEmpty ? 'Tarkh · Configure server'
+              : 'Tarkh · Remote server configured';
+          dot = local ? t.green : server.isEmpty ? t.orange : t.accent;
+          action = _ActionChip(t: t, label: 'Configure', onTap: _openSettings);
+        case _ModelState.t3code:
+          final agent = Get.find<T3AgentService>();
+          agent.settingsRevision.value;
+          final configured = agent.serverUrl.isNotEmpty && agent.token.isNotEmpty;
+          final connected = agent.isConnected.value;
+          icon = Icons.terminal_rounded;
+          title = agent.modelId.isEmpty ? 'T3 Code' : agent.modelId;
+          meta = connected ? 'T3 Code · Connected'
+              : agent.status.value == 'resuming' ? 'T3 Code · Connecting…'
+              : configured ? 'T3 Code · Disconnected'
+              : 'T3 Code · Configure server';
+          dot = connected ? t.green : t.orange;
+          action = _ActionChip(t: t, label: 'Configure', onTap: _openSettings);
+        case _ModelState.agentmesh:
+          final mesh = Get.find<AgentMeshService>();
+          final connected = mesh.isConnected.value;
+          final host = mesh.currentHost;
+          icon = Icons.link_rounded;
+          title = host?.host ?? 'Agent Mesh';
+          meta = connected ? 'Agent Mesh · Connected'
+              : mesh.status.value == 'connecting' ? 'Agent Mesh · Connecting…'
+              : 'Agent Mesh · Disconnected';
+          dot = connected ? t.green : t.orange;
+          action = _ActionChip(t: t, label: 'Configure', onTap: _openSettings);
+        case _ModelState.mesh:
+          final mesh = Get.isRegistered<MeshClusterService>()
+              ? Get.find<MeshClusterService>() : null;
+          final online = mesh?.nodes.any((node) =>
+              node.id == settings.meshModelNodeId.value && node.online) ?? false;
+          icon = Icons.hub_outlined;
+          title = settings.meshModelName.value.isEmpty
+              ? 'Mesh model' : _prettyModel(settings.meshModelName.value);
+          meta = online ? 'Mesh · Online' : 'Mesh · Offline';
+          dot = online ? t.green : t.orange;
+          action = _ActionChip(t: t, label: 'Switch', onTap: _openModels);
         case _ModelState.loading:
           icon = Icons.memory_rounded;
           title = _prettyModel(inf.loadedModelName.value.isNotEmpty
@@ -300,9 +397,9 @@ class _ModelCard extends StatelessWidget {
           meta = [
             'Ready',
             Get.isRegistered<ClusterService>()
-              ? Get.find<ClusterService>().splitSummary ??
-                  (inf.isGpuAccelerated.value ? 'GPU' : 'CPU')
-              : (inf.isGpuAccelerated.value ? 'GPU' : 'CPU'),
+                ? Get.find<ClusterService>().splitSummary ??
+                    (inf.isGpuAccelerated.value ? 'GPU' : 'CPU')
+                : (inf.isGpuAccelerated.value ? 'GPU' : 'CPU'),
             runtime,
           ].join(' · ');
           dot = t.green;
@@ -346,7 +443,8 @@ class _ModelCard extends StatelessWidget {
 
       return _Pressable(
         t: t,
-        onTap: _openModels,
+        onTap: const {_ModelState.tarkh, _ModelState.t3code, _ModelState.agentmesh}
+            .contains(state) ? _openSettings : _openModels,
         padding: const EdgeInsets.fromLTRB(14, 14, 14, 14),
         child: Column(children: [
           Row(children: [
@@ -491,7 +589,9 @@ class _Starters extends StatelessWidget {
     Haptics.selectionClick();
     // No local model yet: the composer is disabled, so go pick one.
     if (!ready) {
-      Get.find<HomeController>().changeTab(1);
+      final mode = Get.find<SettingsController>().inferenceMode.value;
+      Get.find<HomeController>().changeTab(
+          const {'t3code', 'tarkh', 'agentmesh'}.contains(mode) ? 3 : 1);
       return;
     }
     final chat = Get.find<ChatController>();
@@ -508,12 +608,25 @@ class _Starters extends StatelessWidget {
     return Obx(() {
       final inf = Get.find<InferenceService>();
       final img = Get.find<LocalImageService>();
-      final isLocal =
-          Get.find<SettingsController>().inferenceMode.value == 'local';
+      final settings = Get.find<SettingsController>();
+      final mode = settings.inferenceMode.value;
+      final isLocal = mode == 'local';
       final imageMode =
           isLocal && img.isModelLoaded.value && !inf.isModelLoaded.value;
-      final ready =
+      var ready =
           !isLocal || inf.isModelLoaded.value || img.isModelLoaded.value;
+      if (mode == 't3code') {
+        final agent = Get.find<T3AgentService>();
+        agent.settingsRevision.value;
+        ready = agent.serverUrl.isNotEmpty && agent.token.isNotEmpty;
+      } else if (mode == 'tarkh') {
+        TarkhEngine.settingsRevision.value;
+        ready = TarkhEngine.localServerUrl.value.isNotEmpty ||
+            (Get.find<HiveService>().getSetting<String>(
+                AppConstants.keyTarkhServerUrl) ?? '').trim().isNotEmpty;
+      } else if (mode == 'agentmesh') {
+        ready = Get.find<AgentMeshService>().isConnected.value;
+      }
       final items = imageMode ? _imageStarters : _textStarters;
 
       return Column(crossAxisAlignment: CrossAxisAlignment.center, children: [

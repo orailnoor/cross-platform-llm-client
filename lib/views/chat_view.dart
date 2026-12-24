@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
-import 'package:flutter_markdown/flutter_markdown.dart';
+import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:get/get.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:google_fonts/google_fonts.dart';
@@ -12,13 +12,21 @@ import '../controllers/model_controller.dart';
 import '../controllers/home_controller.dart';
 import '../services/cluster_service.dart';
 import '../services/inference_service.dart';
+import '../services/system_ai_service.dart';
 import '../services/local_image_service.dart';
+import '../services/hive_service.dart';
+import '../services/t3_agent_service.dart';
+import '../services/agent_mesh_service.dart';
+import '../services/mesh_service.dart';
+import '../services/runtimes/engines/tarkh_engine.dart';
+import '../core/constants.dart';
 import '../ffi/sd_ffi_bindings.dart';
 import '../utils/thought_parser.dart';
 import '../widgets/attachment_preview.dart';
 import '../widgets/chat_bubble.dart';
 import '../widgets/chat_drawer.dart';
 import '../widgets/home_empty_state.dart';
+import 'workspace_view.dart';
 import '../core/ui.dart';
 import '../widgets/thought_disclosure.dart';
 import '../core/haptics.dart';
@@ -56,6 +64,8 @@ class ChatView extends GetView<ChatController> {
             final streaming = controller.isStreaming.value;
             final text = controller.streamingResponse.value;
             final n = controller.messages.length;
+            final lastAssistant =
+                controller.messages.lastIndexWhere((m) => m.role == 'assistant');
             return NotificationListener<ScrollUpdateNotification>(
               onNotification: (note) {
                 if (note.dragDetails != null && streaming) {
@@ -75,7 +85,12 @@ class ChatView extends GetView<ChatController> {
                   if (i == n && streaming) {
                     return _streamBubble(context, text, isDark);
                   }
-                  return ChatBubble(message: controller.messages[i]);
+                  return ChatBubble(
+                    message: controller.messages[i],
+                    onRegenerate: !streaming && i == lastAssistant
+                        ? controller.regenerateLast
+                        : null,
+                  );
                 },
               ),
             );
@@ -181,6 +196,24 @@ class ChatView extends GetView<ChatController> {
       }),
       actions: [
         Obx(() {
+          final ws = controller.activeWorkspace;
+          final active = ws != null;
+          return IconButton(
+            tooltip: active ? 'Workspace: ${ws.name}' : 'Workspace',
+            onPressed: () {
+              FocusManager.instance.primaryFocus?.unfocus();
+              showWorkspaceSheet(context);
+            },
+            icon: Icon(
+              active ? Icons.workspaces_rounded : Icons.workspaces_outline,
+              size: 20,
+              color: active
+                  ? _appleBlue(context)
+                  : (isDark ? Colors.white : Colors.black),
+            ),
+          );
+        }),
+        Obx(() {
           if (controller.messages.isEmpty) return const SizedBox.shrink();
           final usage = _contextUsage();
           if (usage == null) return const SizedBox.shrink();
@@ -232,6 +265,94 @@ class ChatView extends GetView<ChatController> {
     String pretty(String n) => n.replaceAll(
         RegExp(r'\.(gguf|litertlm|task|bin)$', caseSensitive: false), '');
 
+    if (settings.inferenceMode.value == 'agentmesh') {
+      final mesh = Get.find<AgentMeshService>();
+      final host = mesh.currentHost;
+      final agent = mesh.activeAgentName.value ?? '';
+      final String meta;
+      if (mesh.isConnected.value) {
+        meta = agent.isEmpty ? 'Connected' : 'Connected · $agent';
+      } else {
+        meta =
+            mesh.status.value == 'connecting' ? 'Connecting…' : 'Disconnected';
+      }
+      return (
+        name: host == null ? 'Agent Mesh' : host.host,
+        meta: meta,
+        dot: mesh.isConnected.value ? green : orange,
+        canUnload: false,
+      );
+    }
+    if (settings.inferenceMode.value == 'mesh') {
+      final mesh = Get.isRegistered<MeshClusterService>()
+          ? Get.find<MeshClusterService>()
+          : null;
+      final online = mesh?.nodes
+              .any((n) => n.id == settings.meshModelNodeId.value && n.online) ??
+          false;
+      return (
+        name: settings.meshModelName.value.isEmpty
+            ? 'Mesh model'
+            : pretty(settings.meshModelName.value),
+        meta: [
+          'Mesh',
+          settings.meshModelNodeName.value.isEmpty
+              ? 'another device'
+              : settings.meshModelNodeName.value,
+          if (settings.meshModelIsSystem.value) 'system model',
+          if (!online) 'offline',
+        ].join(' · '),
+        dot: online ? green : orange,
+        canUnload: false,
+      );
+    }
+    if (settings.inferenceMode.value == 'system') {
+      final systemAi = Get.find<SystemAiService>();
+      final availability = systemAi.availability.value;
+      final ready = availability?.available == true;
+      return (
+        name: systemAi.platformEngineName,
+        meta: ready
+            ? 'On-device · Ready'
+            : 'On-device · ${availability?.reason ?? 'checking…'}',
+        dot: ready ? green : orange,
+        canUnload: false,
+      );
+    }
+    if (settings.inferenceMode.value == 't3code') {
+      final agent = Get.find<T3AgentService>();
+      agent.settingsRevision.value;
+      final connected = agent.isConnected.value;
+      final configured = agent.serverUrl.isNotEmpty && agent.token.isNotEmpty;
+      return (
+        name: agent.modelId.isEmpty ? 'T3 Code' : pretty(agent.modelId),
+        meta: connected ? 'T3 Code · Connected'
+            : agent.status.value == 'resuming' ? 'T3 Code · Connecting…'
+            : configured ? 'T3 Code · Disconnected'
+            : 'T3 Code · Configure server',
+        dot: connected ? green : orange,
+        canUnload: false,
+      );
+    }
+    if (settings.inferenceMode.value == 'tarkh') {
+      TarkhEngine.settingsRevision.value;
+      final loaded = TarkhEngine.loadedModelName.value;
+      final local = TarkhEngine.localServerUrl.value.isNotEmpty;
+      final hive = Get.find<HiveService>();
+      final server =
+          (hive.getSetting<String>(AppConstants.keyTarkhServerUrl) ?? '').trim();
+      final model =
+          (hive.getSetting<String>(AppConstants.keyTarkhModelId) ?? '').trim();
+      return (
+        name: local && loaded.isNotEmpty ? pretty(loaded)
+            : model.isNotEmpty ? pretty(model) : 'Tarkh',
+        meta: local ? 'Tarkh · On-device'
+            : server.isEmpty ? 'Tarkh · Configure server'
+            : 'Tarkh · Remote server configured',
+        dot: local ? green : server.isEmpty ? orange : _appleBlue(context),
+        canUnload: local,
+      );
+    }
     if (settings.inferenceMode.value != 'local') {
       final m = settings.selectedCloudModelName;
       return (
@@ -401,10 +522,16 @@ class ChatView extends GetView<ChatController> {
                 const SizedBox(height: 24),
                 Row(children: [
                   Expanded(
-                    child: TonalButton.neutral(ctx, label: 'Switch model',
+                    child: TonalButton.neutral(ctx,
+                        label: const {'t3code', 'tarkh', 'agentmesh'}.contains(
+                            Get.find<SettingsController>().inferenceMode.value)
+                            ? 'Configure integration' : 'Switch model',
                         onTap: () {
                       Navigator.pop(ctx);
-                      Get.find<HomeController>().changeTab(1);
+                      final mode = Get.find<SettingsController>().inferenceMode.value;
+                      Get.find<HomeController>().changeTab(
+                        const {'t3code', 'tarkh', 'agentmesh'}.contains(mode) ? 3 : 1,
+                      );
                     }),
                   ),
                   if (info.canUnload) ...[
@@ -830,6 +957,7 @@ class ChatView extends GetView<ChatController> {
                     final s = Get.find<SettingsController>();
                     final inf = Get.find<InferenceService>();
                     final isCloud = s.inferenceMode.value == 'cloud';
+                    final isSystem = s.inferenceMode.value == 'system';
                     // LiteRT vision models or GGUF models with a vision
                     // projector can take photos.
                     final isLocalVision = s.inferenceMode.value == 'local' &&
@@ -839,9 +967,11 @@ class ChatView extends GetView<ChatController> {
                         (isLocalVision &&
                             inf.loadedModelRuntime.value == 'litert');
                     // Any local text model can read documents: their text is
-                    // extracted and inlined into the prompt.
-                    final isLocalText = s.inferenceMode.value == 'local' &&
-                        inf.isModelLoaded.value;
+                    // extracted and inlined into the prompt. System AI is
+                    // text-only for now but can read documents the same way.
+                    final isLocalText = (s.inferenceMode.value == 'local' &&
+                            inf.isModelLoaded.value) ||
+                        isSystem;
                     if (!isCloud && !isLocalText) {
                       return const SizedBox.shrink();
                     }

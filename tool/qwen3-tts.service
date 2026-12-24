@@ -1,0 +1,15 @@
+[Unit]
+Description=Qwen3-TTS-12Hz-1.7B-Base via llama-server (/v1/audio/speech)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=jonas
+Environment=LD_LIBRARY_PATH=/home/jonas/flint-rpc
+ExecStart=/home/jonas/flint-rpc/llama-server -m /home/jonas/Documents/models/qwen3-tts/Qwen3-TTS-12Hz-1.7B-Base-Q4_K_M.gguf -mm /home/jonas/Documents/models/qwen3-tts/mmproj-Qwen3-TTS-12Hz-1.7B-Base-Q8_0.gguf --tts-lang de --port 8082 --host 0.0.0.0
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target

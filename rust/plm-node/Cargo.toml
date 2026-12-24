@@ -1,0 +1,37 @@
+[package]
+name = "plm-node"
+version = "0.1.0"
+edition = "2021"
+description = "PrivateLM standalone node server: discovery, metrics, tasks, resource locks, shared storage (Rust)."
+license = "MIT"
+
+[[bin]]
+name = "plm-node"
+path = "src/main.rs"
+
+[lib]
+name = "plm_node"
+path = "src/lib.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+axum = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+rustls = { version = "0.23", features = ["ring"] }
+rustls-pemfile = "2"
+tokio-rustls = "0.26"
+fuser = "0.15"
+libc = "0.2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+sysinfo = "0.33"
+uuid = { version = "1", features = ["v4"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+
+[dev-dependencies]
+rcgen = "0.13"

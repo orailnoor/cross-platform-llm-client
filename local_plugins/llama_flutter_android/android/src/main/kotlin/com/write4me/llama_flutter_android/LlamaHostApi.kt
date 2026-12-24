@@ -66,7 +66,18 @@ data class ModelConfig (
    */
   val nGpuLayers: Long? = null,
   /** Absolute path to the vision projector file (`mmproj`) for VL models. */
-  val mmprojPath: String? = null
+  val mmprojPath: String? = null,
+  /** Threads for prompt/batch processing. Null or 0 = same as nThreads. */
+  val nThreadsBatch: Long? = null,
+  /** Logical batch size. Null or 0 keeps the native default (512). */
+  val nBatch: Long? = null,
+  /** Physical micro-batch. Null or 0 keeps llama.cpp's default (512). */
+  val nUbatch: Long? = null,
+  /** Flash attention: -1 auto, 0 off, 1 on. Null keeps llama.cpp's auto. */
+  val flashAttn: Long? = null,
+  /** KV-cache element type for K/V: 'f16' (default), 'q8_0', 'q4_0', ... */
+  val kvTypeK: String? = null,
+  val kvTypeV: String? = null
 )
  {
   companion object {
@@ -76,7 +87,14 @@ data class ModelConfig (
       val contextSize = pigeonVar_list[2] as Long
       val nGpuLayers = pigeonVar_list[3] as Long?
       val mmprojPath = pigeonVar_list[4] as String?
-      return ModelConfig(modelPath, nThreads, contextSize, nGpuLayers, mmprojPath)
+      val nThreadsBatch = if (pigeonVar_list.size > 5) pigeonVar_list[5] as Long? else null
+      val nBatch = if (pigeonVar_list.size > 6) pigeonVar_list[6] as Long? else null
+      val nUbatch = if (pigeonVar_list.size > 7) pigeonVar_list[7] as Long? else null
+      val flashAttn = if (pigeonVar_list.size > 8) pigeonVar_list[8] as Long? else null
+      val kvTypeK = if (pigeonVar_list.size > 9) pigeonVar_list[9] as String? else null
+      val kvTypeV = if (pigeonVar_list.size > 10) pigeonVar_list[10] as String? else null
+      return ModelConfig(modelPath, nThreads, contextSize, nGpuLayers, mmprojPath,
+          nThreadsBatch, nBatch, nUbatch, flashAttn, kvTypeK, kvTypeV)
     }
   }
   fun toList(): List<Any?> {
@@ -85,7 +103,13 @@ data class ModelConfig (
       nThreads,
       contextSize,
       nGpuLayers,
-      mmprojPath
+      mmprojPath,
+      nThreadsBatch,
+      nBatch,
+      nUbatch,
+      flashAttn,
+      kvTypeK,
+      kvTypeV
     )
   }
 }

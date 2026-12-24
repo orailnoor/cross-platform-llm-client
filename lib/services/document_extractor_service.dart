@@ -10,11 +10,19 @@ import 'package:syncfusion_flutter_pdf/pdf.dart';
 class DocumentExtractorService {
   /// Extract text from a file based on its extension.
   static Future<String> extractText(String path, String extension) async {
+    final bytes = await File(path).readAsBytes();
+    return extractTextFromBytes(bytes, extension);
+  }
+
+  /// Same as [extractText], but from in-memory bytes. Needed on web, where
+  /// picked files have no file-system path.
+  static Future<String> extractTextFromBytes(
+      List<int> bytes, String extension) async {
     switch (extension.toLowerCase()) {
       case 'pdf':
-        return _extractPdf(path);
+        return _extractPdf(bytes);
       case 'docx':
-        return _extractDocx(path);
+        return _extractDocx(bytes);
       case 'txt':
       case 'md':
       case 'json':
@@ -29,7 +37,6 @@ class DocumentExtractorService {
       case 'js':
       case 'ts':
       case 'py':
-        final bytes = await File(path).readAsBytes();
         return utf8.decode(bytes, allowMalformed: true);
       default:
         throw UnsupportedError(
@@ -39,8 +46,7 @@ class DocumentExtractorService {
   }
 
   /// Extract text from a PDF file using Syncfusion PDF.
-  static Future<String> _extractPdf(String path) async {
-    final bytes = await File(path).readAsBytes();
+  static Future<String> _extractPdf(List<int> bytes) async {
     final document = PdfDocument(inputBytes: bytes);
     try {
       final extractor = PdfTextExtractor(document);
@@ -51,8 +57,7 @@ class DocumentExtractorService {
   }
 
   /// Extract text from a DOCX file using pure Dart (archive + xml).
-  static Future<String> _extractDocx(String path) async {
-    final bytes = await File(path).readAsBytes();
+  static Future<String> _extractDocx(List<int> bytes) async {
     final archive = ZipDecoder().decodeBytes(bytes);
 
     final documentFile = archive.files.firstWhere(

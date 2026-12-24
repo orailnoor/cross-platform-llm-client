@@ -126,6 +126,9 @@ class ServerView extends GetView<ServerController> {
                     url: controller.localUrl.value == null
                         ? null
                         : controller.openAiBaseUrl),
+                _UrlRow(
+                    label: 'Web chat client (open in a browser)',
+                    url: controller.localUrl.value),
               ]),
               const SizedBox(height: 12),
               _HealthTest(baseUrl: controller.localUrl.value),
@@ -150,6 +153,13 @@ class ServerView extends GetView<ServerController> {
                 lang: 'python',
                 code:
                     'from openai import OpenAI\n\nclient = OpenAI(\n    base_url="${controller.baseUrl}/v1",\n    api_key="${controller.requiresApiKey ? controller.apiKey.value : "not-needed"}"\n)\n\nresponse = client.chat.completions.create(\n    model="${controller.inference.loadedModelName.value}",\n    messages=[{"role": "user", "content": "Hello"}],\n)\nprint(response.choices[0].message.content)',
+              ),
+              const SizedBox(height: 12),
+              _CodeBlock(
+                title: 'PrivateLM Dart SDK (sdk/privatelm_sdk)',
+                lang: 'dart',
+                code:
+                    'import \'package:privatelm_sdk/privatelm_sdk.dart\';\n\nfinal client = PrivateLmClient(\n  config: PrivateLmConfig(\n    baseUrl: "${controller.baseUrl}",\n    apiKey: "${controller.requiresApiKey ? controller.apiKey.value : "not-needed"}",\n  ),\n);\n\nawait for (final text in client.chatTextStream([\n  ChatMessage.user("Hello"),\n])) {\n  stdout.write(text);\n}',
               ),
             ],
           ],

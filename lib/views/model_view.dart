@@ -5,11 +5,15 @@ import 'package:google_fonts/google_fonts.dart';
 import '../controllers/cloud_model_controller.dart';
 import '../controllers/model_controller.dart';
 import '../controllers/settings_controller.dart';
+import '../services/mesh_service.dart';
 import '../core/ui.dart';
 import '../models/ai_model.dart';
 import '../services/download_service.dart';
 import '../services/inference_service.dart';
 import '../services/local_image_service.dart';
+import '../services/mesh/mesh_logic.dart';
+import '../services/system_ai_service.dart';
+import '../services/runtimes/engines/tarkh_engine.dart';
 
 const _tabular = [FontFeature.tabularFigures()];
 
@@ -223,7 +227,11 @@ class ModelView extends GetView<ModelController> {
       final String name;
       final String meta;
       final IconData icon;
-      if (localImage.isModelLoaded.value) {
+      if (TarkhEngine.loadedModelName.value.isNotEmpty) {
+        name = TarkhEngine.loadedModelName.value;
+        meta = 'Loaded · Tarkh engine';
+        icon = Icons.hub_rounded;
+      } else if (localImage.isModelLoaded.value) {
         name = localImage.loadedModelName.value;
         meta =
             'Loaded · Image generation · ${localImage.isUsingGpu.value ? 'GPU accelerated' : 'CPU'}';
@@ -422,7 +430,12 @@ class ModelView extends GetView<ModelController> {
       final imageLoading = localImage.isLoadingModel.value &&
           (localImage.loadingModelName.value == model.filename ||
               localImage.loadingModelName.value == unzipped);
-      if (!textLoading && !imageLoading) return const SizedBox.shrink();
+      final modelController = Get.find<ModelController>();
+      final tarkhLoading = modelController.isLoadingTarkh.value &&
+          modelController.loadingTarkhModelName.value == model.filename;
+      if (!textLoading && !imageLoading && !tarkhLoading) {
+        return const SizedBox.shrink();
+      }
       final progress = textLoading ? inference.modelLoadProgress.value : 0.0;
 
       return Column(
@@ -782,7 +795,7 @@ class ModelView extends GetView<ModelController> {
                       isCustom ? Icons.tune_rounded : Icons.smart_toy_outlined,
                   title: isCustom ? 'Configure and select' : 'Select model',
                   subtitle: isCustom
-                      ? 'Set base URL, key, and model ID'
+                      ? 'Set base URL, optional key, and model ID'
                       : 'Search provider models or enter a model ID',
                   chevron: true,
                   onTap: () {
@@ -906,7 +919,7 @@ class ModelView extends GetView<ModelController> {
       context,
       title: 'Custom provider',
       subtitle:
-          'Use any OpenAI-compatible endpoint. Enter the base URL without /chat/completions.',
+          'Use an OpenAI-compatible local or remote endpoint. Discover models or enter an ID manually.',
       builder: (ctx) {
         final t = AppTokens.of(ctx);
         return Column(
@@ -931,11 +944,16 @@ class ModelView extends GetView<ModelController> {
                           borderRadius: BorderRadius.circular(12),
                           dropdownColor:
                               t.isDark ? const Color(0xFF2C2C2E) : Colors.white,
-                          icon: Icon(Icons.expand_more_rounded,
-                              color: t.muted, size: 20),
+                          icon: Icon(
+                            Icons.expand_more_rounded,
+                            color: t.muted,
+                            size: 20,
+                          ),
                           style: t.body,
-                          decoration:
-                              _sheetInput(ctx, hint: 'Choose a provider'),
+                          decoration: _sheetInput(
+                            ctx,
+                            hint: 'Choose a provider',
+                          ),
                           items: [
                             for (var i = 0; i < profiles.length; i++)
                               DropdownMenuItem(
@@ -1034,6 +1052,44 @@ class ModelView extends GetView<ModelController> {
                 decoration: _sheetInput(ctx, hint: 'e.g. llama-3.1-8b'),
               ),
             ),
+            const SizedBox(height: 10),
+            Obx(() {
+              final busy = cloud.isDiscoveringCustomModels.value;
+              final models = cloud.customDiscoveredModels.toList();
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  OutlinedButton.icon(
+                    onPressed: busy ? null : cloud.discoverCustomModels,
+                    icon: busy
+                        ? const SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.search_rounded),
+                    label: Text(
+                      busy ? 'Finding models…' : 'Discover server models',
+                    ),
+                  ),
+                  if (models.isNotEmpty)
+                    DropdownButton<String>(
+                      isExpanded: true,
+                      hint: Text('Choose from ${models.length} models'),
+                      items: [
+                        for (final model in models)
+                          DropdownMenuItem(
+                            value: model,
+                            child: Text(model, overflow: TextOverflow.ellipsis),
+                          ),
+                      ],
+                      onChanged: (id) {
+                        if (id != null) cloud.customModelController.text = id;
+                      },
+                    ),
+                ],
+              );
+            }),
             const SizedBox(height: 24),
             PrimaryButton(
               label: 'Save and select',
@@ -1047,15 +1103,17 @@ class ModelView extends GetView<ModelController> {
             ),
             const SizedBox(height: 8),
             Center(
-              child: Obx(() => _TextAction(
-                    label: cloud.customProfileIndex >= 0
-                        ? 'Remove selected provider'
-                        : 'Clear form',
-                    color: t.red,
-                    onTap: () async {
-                      await cloud.clearCustomProvider();
-                    },
-                  )),
+              child: Obx(
+                () => _TextAction(
+                  label: cloud.customProfileIndex >= 0
+                      ? 'Remove selected provider'
+                      : 'Clear form',
+                  color: t.red,
+                  onTap: () async {
+                    await cloud.clearCustomProvider();
+                  },
+                ),
+              ),
             ),
           ],
         );
@@ -1502,7 +1560,8 @@ class ModelView extends GetView<ModelController> {
       final inference = Get.find<InferenceService>();
       final localImage = Get.find<LocalImageService>();
       final isActive = inference.loadedModelName.value == actualFilename ||
-          localImage.loadedModelName.value == actualFilename;
+          localImage.loadedModelName.value == actualFilename ||
+          TarkhEngine.loadedModelName.value == actualFilename;
       final isCurrentlyDownloading =
           controller.isDownloadingModel(model.filename);
       final isAnyModelLoading =
@@ -1520,11 +1579,13 @@ class ModelView extends GetView<ModelController> {
           .clamp(0.0, 100.0)
           .toStringAsFixed(0);
 
-      final runtime = controller.isLiteRtModel(model)
-          ? 'LiteRT'
-          : controller.isLlamaModel(model)
-              ? 'GGUF'
-              : null;
+      final runtime = actualFilename.toLowerCase().endsWith('.tarkh')
+          ? 'Tarkh'
+          : controller.isLiteRtModel(model)
+              ? 'LiteRT'
+              : controller.isLlamaModel(model)
+                  ? 'GGUF'
+                  : null;
 
       // Primary action (right). While downloading: a progress ring with the
       // percentage (cancel lives in the pinned downloads card at the top).
@@ -1584,6 +1645,15 @@ class ModelView extends GetView<ModelController> {
             'Delete model',
             true,
             () => _confirmDeleteModel(context, actualFilename),
+          ),
+        if (!isCurrentlyDownloading &&
+            isDownloaded &&
+            controller.isImageModel(model))
+          (
+            Icons.devices_other_rounded,
+            'Load on another device…',
+            false,
+            () => _showRemoteImageLoad(context, actualFilename),
           ),
         if (!isCurrentlyDownloading &&
             !isDownloaded &&
@@ -1750,10 +1820,312 @@ class ModelView extends GetView<ModelController> {
           _sortAction(),
         ]),
       ),
+      ..._buildSystemModels(context),
+      ..._buildMeshModels(context),
       ...group('Chat', chat),
       ...group('Vision', vision),
       ...group('Image', image),
     ];
+  }
+
+  /// The platform's built-in models (Gemini Nano on Android, Apple
+  /// Intelligence on iPadOS/iOS). They are advertised to every device in the
+  /// mesh and can serve prompts through it.
+  List<Widget> _buildSystemModels(BuildContext context) {
+    if (!Get.isRegistered<SystemAiService>()) return const [];
+    final service = Get.find<SystemAiService>();
+    if (!service.isSupportedPlatform) return const [];
+    return [
+      SectionHeader('System models',
+          padding: const EdgeInsets.fromLTRB(4, 14, 0, 8)),
+      Obx(() {
+        final availability = service.availability.value;
+        final ready = availability?.available ?? false;
+        final downloadable = availability?.downloadable ?? false;
+        return AppGroup(children: [
+          AppRow(
+            icon: Icons.auto_awesome_rounded,
+            title: service.platformEngineName,
+            subtitle: availability?.label ?? 'Checking availability…',
+            trailing: Icon(
+              ready
+                  ? Icons.check_circle_rounded
+                  : downloadable
+                      ? Icons.download_rounded
+                      : Icons.error_outline_rounded,
+              size: 20,
+            ),
+            onTap: () async {
+              Get.find<SettingsController>().setInferenceMode('system');
+              if (downloadable) {
+                await service.prepare();
+              }
+              showToast(
+                'System AI',
+                ready
+                    ? '${service.platformEngineName} is used for chat now.'
+                    : 'Switch to System AI in the chat settings to use it.',
+                tone: ToastTone.success,
+              );
+            },
+          ),
+        ]);
+      }),
+    ];
+  }
+
+  /// Models hosted by other devices in the mesh (loaded GGUFs and their
+  /// platform system models). Tapping one points chat at that device.
+  List<Widget> _buildMeshModels(BuildContext context) {
+    if (!Get.isRegistered<MeshClusterService>()) return const [];
+    final mesh = Get.find<MeshClusterService>();
+    final settings = Get.find<SettingsController>();
+    return [
+      SectionHeader('Models on other devices',
+          padding: const EdgeInsets.fromLTRB(4, 14, 0, 8)),
+      Obx(() {
+        final models = mesh.hostedModels.where((m) => !m.isLocal).toList();
+        if (models.isEmpty) {
+          return AppGroup(children: [
+            AppRow(
+              icon: Icons.devices_other_rounded,
+              title: 'No models shared yet',
+              subtitle: mesh.clusterEnabled.value
+                  ? 'Waiting for devices in the mesh…'
+                  : 'Turn on the device mesh to chat across devices',
+            ),
+          ]);
+        }
+        return AppGroup(children: [
+          for (final m in models) _meshModelRow(context, mesh, settings, m),
+        ]);
+      }),
+    ];
+  }
+
+  /// One row per model hosted elsewhere. All devices serving it are listed;
+  /// offline ones are marked instead of silently disappearing.
+  Widget _meshModelRow(BuildContext context, MeshClusterService mesh,
+      SettingsController settings, MeshHostedModel m) {
+    final hosts = MeshLogic.modelHosts(
+        nodes: mesh.nodes,
+        modelName: m.modelName,
+        isSystem: m.isSystem,
+        isImage: m.isImage);
+    final online = hosts.where((h) => h.online).toList();
+    final hostLabel = hosts.isEmpty
+        ? m.nodeName
+        : hosts
+            .map((h) => h.online ? h.name : '${h.name} (offline)')
+            .join(', ');
+    // Selection follows the model, not the host: the same model served by
+    // another device still counts as selected.
+    final selected = settings.inferenceMode.value == 'mesh' &&
+        settings.meshModelName.value == m.modelName &&
+        settings.meshModelIsSystem.value == m.isSystem &&
+        settings.meshModelIsImage.value == m.isImage;
+    final nodeId = online.isEmpty ? m.nodeId : online.first.id;
+    final nodeName = online.isEmpty ? m.nodeName : online.first.name;
+    final kindLabel = m.isSystem
+        ? 'system model'
+        : m.isImage
+            ? 'image model'
+            : 'hosted model';
+    // A text model hosted elsewhere can be unloaded there; system models
+    // have nothing to unload and image models have their own sheet.
+    final canUnload = !m.isSystem && !m.isImage && online.isNotEmpty;
+    return AppRow(
+      icon: m.isSystem
+          ? Icons.auto_awesome_rounded
+          : m.isImage
+              ? Icons.image_rounded
+              : Icons.memory_rounded,
+      title: m.modelName,
+      subtitle: '$hostLabel · $kindLabel · mesh',
+      trailing: selected || canUnload
+          ? Row(mainAxisSize: MainAxisSize.min, children: [
+              if (selected)
+                const Icon(Icons.check_circle_rounded,
+                    size: 20, color: Color(0xFF34C759)),
+              if (canUnload)
+                IconButton(
+                  tooltip: 'Unload on ${online.first.name}',
+                  visualDensity: VisualDensity.compact,
+                  icon: const Icon(Icons.stop_circle_outlined, size: 20),
+                  onPressed: () =>
+                      _unloadTextOnNode(context, mesh, online.first),
+                ),
+            ])
+          : null,
+      onTap: () async {
+        await settings.selectMeshModel(
+          nodeId: nodeId,
+          nodeName: nodeName,
+          modelName: m.modelName,
+          isSystem: m.isSystem,
+          isImage: m.isImage,
+        );
+        showToast(
+            'Mesh model',
+            m.isImage
+                ? 'Image generation now runs on $nodeName.'
+                : 'Chat now uses ${m.modelName} on $nodeName.',
+            tone: ToastTone.success);
+      },
+    );
+  }
+
+  /// "Load on another device…": pick a mesh device that can host Stable
+  /// Diffusion, load a model that is downloaded here on it (the file must
+  /// exist there too), or unload one that is already loaded there.
+  void _showRemoteImageLoad(BuildContext context, String filename) {
+    if (!Get.isRegistered<MeshClusterService>()) {
+      showToast('Device mesh', 'The device mesh is not available.',
+          tone: ToastTone.warning);
+      return;
+    }
+    final mesh = Get.find<MeshClusterService>();
+    if (!mesh.clusterEnabled.value) {
+      showToast('Device mesh is off',
+          'Turn the mesh on to use a model on another device.',
+          tone: ToastTone.warning);
+      return;
+    }
+    final busy = <String>{}.obs;
+    showAppSheet<void>(
+      context,
+      title: 'Load on another device',
+      subtitle: filename,
+      builder: (ctx) => Obx(() {
+        final candidates = MeshLogic.imageHostCandidates(
+            nodes: mesh.nodes, selfId: mesh.nodeId);
+        final loaded = candidates.where((n) => n.imageModelLoaded).toList();
+        final working = busy.isNotEmpty;
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (candidates.isEmpty)
+              const AppNotice(
+                'No other device in the mesh can host image models right '
+                'now. Image models run on Android and iOS devices only.',
+                icon: Icons.devices_other_rounded,
+              )
+            else
+              AppGroup(dividerIndent: 60, children: [
+                for (final n in candidates)
+                  AppRow(
+                    icon: Icons.phone_android_rounded,
+                    title: n.name,
+                    subtitle: [
+                      if (n.imageModelLoaded)
+                        'Loaded: ${n.imageModelName ?? 'image model'}'
+                      else
+                        'Ready to load',
+                      if (n.imageGenerating) 'generating',
+                      if (n.imageBackend != null) n.imageBackend!,
+                    ].join(' · '),
+                    trailing: busy.contains(n.id)
+                        ? const SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(strokeWidth: 2))
+                        : null,
+                    onTap: working
+                        ? null
+                        : () => _loadImageOnNode(mesh, n, filename, busy),
+                  ),
+              ]),
+            if (loaded.isNotEmpty) ...[
+              const SectionHeader('Loaded image models'),
+              AppGroup(dividerIndent: 60, children: [
+                for (final n in loaded)
+                  AppRow(
+                    icon: Icons.stop_circle_outlined,
+                    title: 'Unload on ${n.name}',
+                    subtitle: n.imageModelName ?? '',
+                    destructive: true,
+                    onTap: working
+                        ? null
+                        : () => _unloadImageOnNode(mesh, n, busy),
+                  ),
+              ]),
+            ],
+          ],
+        );
+      }),
+    );
+  }
+
+  Future<void> _loadImageOnNode(MeshClusterService mesh, MeshNodeInfo node,
+      String filename, Set<String> busy) async {
+    busy.add(node.id);
+    try {
+      final result =
+          await mesh.loadImageRemote(nodeId: node.id, filename: filename);
+      final ok = result['loaded'] == true;
+      showToast(
+        ok ? 'Image model' : 'Model not loaded',
+        (result['result'] ?? '').toString(),
+        tone: ok ? ToastTone.success : ToastTone.warning,
+        duration: ok ? const Duration(seconds: 3) : const Duration(seconds: 6),
+      );
+    } catch (e) {
+      final message = e.toString();
+      final missing = message.contains('409') ||
+          message.toLowerCase().contains('not found');
+      final busy = message.contains('429');
+      showToast(
+        'Could not load on ${node.name}',
+        missing
+            ? 'The file is not on ${node.name} yet. Copy it first with '
+                '"Models on LAN", then try again.'
+            : busy
+                ? '${node.name} is busy right now. Wait for the running job, '
+                    'then try again.'
+                : message,
+        tone: ToastTone.error,
+        duration: const Duration(seconds: 6),
+      );
+    } finally {
+      busy.remove(node.id);
+    }
+  }
+
+  Future<void> _unloadImageOnNode(
+      MeshClusterService mesh, MeshNodeInfo node, Set<String> busy) async {
+    busy.add(node.id);
+    try {
+      await mesh.unloadImageRemote(nodeId: node.id);
+      showToast('Image model', 'Unloaded on ${node.name}.',
+          tone: ToastTone.success);
+    } catch (e) {
+      showToast('Could not unload on ${node.name}', '$e',
+          tone: ToastTone.error);
+    } finally {
+      busy.remove(node.id);
+    }
+  }
+
+  /// Unloads a text model hosted on another mesh device, after confirming.
+  Future<void> _unloadTextOnNode(
+      BuildContext context, MeshClusterService mesh, MeshNodeInfo node) async {
+    final ok = await confirmSheet(
+      context,
+      title: 'Unload model?',
+      message: '${node.name} stops hosting ${node.modelName ?? 'its model'}. '
+          'Chats fall back to another device if one can serve them.',
+      confirmLabel: 'Unload',
+      destructive: true,
+    );
+    if (!ok) return;
+    try {
+      await mesh.unloadRemote(nodeId: node.id, modelName: node.modelName);
+      showToast('Model unloaded', '${node.name} no longer hosts a model.',
+          tone: ToastTone.success);
+    } catch (e) {
+      showToast('Could not unload on ${node.name}', '$e',
+          tone: ToastTone.error, duration: const Duration(seconds: 6));
+    }
   }
 
   /// Browse: the catalogue for the selected type, recommended pick first.

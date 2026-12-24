@@ -1,0 +1,21 @@
+[Unit]
+Description=PrivateLM Tarkh (quanta_core) OpenAI-compatible model server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=jonas
+WorkingDirectory=/home/jonas/free_localai
+# TARKH_MODEL is the first argument of the wrapper script.
+Environment=TARKH_CORE=/home/jonas/tarkh/releases/quanta_core-linux-x86_64
+Environment=TARKH_HOST=0.0.0.0
+Environment=TARKH_PORT=8080
+# Optional: Environment=TARKH_API_KEY=tk-...
+ExecStart=/home/jonas/free_localai/tool/tarkh_server.sh /home/jonas/Documents/models/Flint-40B-A2.5B-8GB-REAP50-UD-IQ2_XXS.gguf
+Restart=always
+RestartSec=2
+KillSignal=SIGTERM
+
+[Install]
+WantedBy=multi-user.target

@@ -1,7 +1,7 @@
 name: privatelm
 description: AI Chat — Local/Cloud LLM Assistant
 publish_to: "none"
-version: 1.0.7+7
+version: 1.0.19+19
 
 environment:
   sdk: ">=3.3.0 <4.0.0"
@@ -21,6 +21,8 @@ dependencies:
   llama_flutter_android: ^0.2.0
   sd_flutter_android:
     path: local_plugins/sd_flutter_android
+  tarkh_flutter_apple:
+    path: local_plugins/tarkh_flutter_apple
 
   # FFI for native library interop
   ffi: ^2.1.2
@@ -29,6 +31,7 @@ dependencies:
   web: ^1.1.1
 
   # Networking
+  dartssh2: ^4.1.0
   dio: ^5.7.0
   http: ^1.2.0
 
@@ -46,17 +49,20 @@ dependencies:
 
   # UI
   google_fonts: ^6.2.0
-  flutter_markdown: ^0.7.4
+  flutter_markdown_plus: ^1.1.0
+
+  # In-chat JS sandbox (interactive artifacts)
+  webview_flutter: ^4.14.1
 
   # Utils
   uuid: ^4.5.0
   intl: ^0.19.0
+  crypto: ^3.0.8
 
   # Background / Boot Persistence
   flutter_background_service: ^5.0.5
   flutter_local_notifications: ^17.0.0
   file_picker: ^11.0.2
-  flutter_inappwebview: ^6.1.5
   image: ^4.8.0
   flutter_litert_lm:
     path: local_plugins/flutter_litert_lm
@@ -70,6 +76,7 @@ dependencies:
   xml: ^6.6.1
   qr_flutter: ^4.1.0
   mobile_scanner: ^7.4.2
+  xterm: ^4.0.0
 
 dev_dependencies:
   flutter_test:
@@ -86,4 +93,5 @@ flutter:
   assets:
     - assets/
     - assets/webgpu_engine.html
+    - assets/web_client.html
     - assets/icons/

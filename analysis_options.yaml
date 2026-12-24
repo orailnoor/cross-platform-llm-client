@@ -8,5 +8,14 @@ linter:
 
 analyzer:
   exclude:
+    # Nested package with its own analysis_options.yaml/pubspec; analyzed
+    # separately when working inside it.
+    - sdk/**
     - build/**
     - "**/build/**"
+    - android/**
+    - ios/**
+    - web/**
+    - macos/**
+    - linux/**
+    - windows/**

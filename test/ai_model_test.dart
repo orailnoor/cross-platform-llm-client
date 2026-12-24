@@ -2,6 +2,19 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:privatelm/models/ai_model.dart';
 
 void main() {
+  group('AiModel.runtimeFromFilename', () {
+    test('maps .tarkh to the Tarkh runtime', () {
+      expect(
+        AiModel.runtimeFromFilename('Inkling-2-Mini-Tarkh-v2.tarkh'),
+        AiModel.runtimeTarkh,
+      );
+    });
+
+    test('keeps GGUF on llama.cpp', () {
+      expect(AiModel.runtimeFromFilename('model.gguf'), AiModel.runtimeLlama);
+    });
+  });
+
   group('AiModel.hasVisionMarker', () {
     test('does not classify text-only Gemma 4 bundles as vision models', () {
       expect(

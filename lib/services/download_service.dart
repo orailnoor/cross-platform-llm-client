@@ -1,11 +1,17 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:isolate';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:get/get.dart';
 import '../controllers/model_controller.dart';
 import '../core/ui.dart';
+import 'hive_service.dart';
+import 'lan_model_share_service.dart';
+import 'storage/chunk_source.dart';
+import 'storage/multi_source_downloader.dart' show MultiSourceDownloader, sha256File;
+import 'storage/model_integrity.dart';
 import 'update_service.dart';
 
 import 'download_native.dart' if (dart.library.html) 'download_web.dart'
@@ -45,6 +51,26 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
   final _nativeDownloadIds = <String, int>{};
   // Kept so a stalled system download can be retried with our own downloader.
   final _nativeDownloadUrls = <String, String>{};
+  // Expected SHA-256 per file for the current download session.
+  final _expectedSha = <String, String>{};
+
+  HiveService get _hive => Get.find<HiveService>();
+
+  /// Verified SHA-256 of a downloaded file, if it was checked before.
+  String? verifiedHashFor(String filename) {
+    final entry = _verifiedHashes[filename];
+    return entry is Map ? entry['sha256'] as String? : null;
+  }
+
+  /// Records a hash that was verified elsewhere (e.g. a LAN copy).
+  Future<void> recordVerified(String filename, String sha256, int size) =>
+      _recordVerified(filename, sha256, size);
+
+  /// Verified hashes persisted across restarts: filename → {sha256, size}.
+  Map<String, dynamic> get _verifiedHashes {
+    final raw = _hive.getSetting<Map>('model_sha256');
+    return raw == null ? {} : Map<String, dynamic>.from(raw);
+  }
 
   bool get isDownloadingAny => activeDownloads.isNotEmpty;
 
@@ -142,6 +168,8 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
               try {
                 Get.find<ModelController>().refreshDownloaded();
               } catch (_) {}
+              // Verify the finished file against the Hugging Face hash once.
+              unawaited(_verifyAfterDownload(filename));
             } else if (status == 'Download stalled') {
               // The system downloader never started (common on some OEM
               // ROMs); retry with the app's own resumable downloader.
@@ -269,6 +297,26 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
     final downloadProgress = DownloadProgress(filename: filename);
     activeDownloads[filename] = downloadProgress;
 
+    // Fetch the file hash Hugging Face publishes for this file once, so the
+    // finished download can be verified before the model is ever loaded.
+    final expected = await _expectedHashFor(url, filename, authToken: authToken);
+    if (expected != null) _expectedSha[filename] = expected;
+
+    // If another device in the LAN already has this model, pull from it in
+    // parallel with the internet source instead of making the user choose.
+    final peers = _lanPeersWith(filename);
+    if (peers.isNotEmpty) {
+      try {
+        return await _multiSourceDownload(
+            url, filename, downloadProgress, peers,
+            authToken: authToken);
+      } catch (e) {
+        print('[DownloadService] Multi-source download failed, falling '
+            'back to the normal downloader: $e');
+        activeDownloads[filename] = downloadProgress;
+      }
+    }
+
     if (Platform.isAndroid) {
       try {
         final modelsDirectory = await modelsDir;
@@ -293,6 +341,160 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
       return _directDownload(url, filename, downloadProgress,
           authToken: authToken);
     }
+  }
+
+  /// Expected SHA-256 for [filename]: already verified, already expected, or
+  /// fetched once from Hugging Face.
+  Future<String?> _expectedHashFor(String url, String filename,
+      {String? authToken}) async {
+    final verified = _verifiedHashes[filename];
+    if (verified is Map && verified['sha256'] is String) {
+      return verified['sha256'] as String;
+    }
+    final known = _persistedExpected()[filename];
+    if (known is String && known.isNotEmpty) return known;
+    final fetched = await fetchHfSha256(url, authToken: authToken);
+    if (fetched != null) {
+      final map = _persistedExpected();
+      map[filename] = fetched;
+      await _hive.setSetting('model_sha_expected', map);
+    }
+    return fetched;
+  }
+
+  Map<String, dynamic> _persistedExpected() {
+    final raw = _hive.getSetting<Map>('model_sha_expected');
+    return raw == null ? <String, dynamic>{} : Map<String, dynamic>.from(raw);
+  }
+
+  /// LAN devices that already hold [filename].
+  List<LanModelPeer> _lanPeersWith(String filename) {
+    if (!Get.isRegistered<LanModelShareService>()) return const [];
+    return Get.find<LanModelShareService>()
+        .peers
+        .where((peer) => peer.models.contains(filename))
+        .toList();
+  }
+
+  Future<int> _peerSize(LanModelPeer peer, String filename) async {
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 5);
+    try {
+      final request = await client
+          .headUrl(Uri.http('${peer.host}:${peer.port}', '/models/$filename'));
+      final response = await request.close();
+      await response.drain<void>();
+      return response.contentLength > 0 ? response.contentLength : 0;
+    } catch (_) {
+      return 0;
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  /// Pulls one file from the internet and every LAN copy at once, then
+  /// verifies the whole-file hash.
+  Future<String> _multiSourceDownload(
+    String url,
+    String filename,
+    DownloadProgress progress,
+    List<LanModelPeer> peers, {
+    String? authToken,
+  }) async {
+    final savePath = await modelPath(filename);
+    var total = await getRemoteFileSize(url, authToken: authToken);
+    if (total <= 0) {
+      for (final peer in peers) {
+        total = await _peerSize(peer, filename);
+        if (total > 0) break;
+      }
+    }
+    if (total <= 0) throw Exception('unknown file size');
+    final headers = authToken == null || authToken.isEmpty
+        ? const <String, String>{}
+        : {HttpHeaders.authorizationHeader: 'Bearer $authToken'};
+    final sources = <ChunkSource>[
+      HttpRangeChunkSource(Uri.parse(url),
+          size: total,
+          id: 'internet',
+          maxConcurrency: 4,
+          headers: headers),
+      for (final peer in peers)
+        HttpRangeChunkSource(
+          Uri.http('${peer.host}:${peer.port}', '/models/$filename'),
+          size: total,
+          id: 'peer:${peer.host}',
+          maxConcurrency: 4,
+          // LAN copies are usually far faster than the internet link.
+          speedGbps: 1.0,
+        ),
+    ];
+    progress.startedAt = DateTime.now();
+    progress.status.value = 'Pulling from ${sources.length} sources…';
+    final sha = await MultiSourceDownloader().download(
+      sources: sources,
+      totalSize: total,
+      target: File(savePath),
+      expectedSha256: _expectedSha[filename],
+      onProgress: (p) {
+        progress.downloadedBytes.value = p.bytesDone;
+        progress.totalBytes.value = p.bytesTotal;
+        progress.progress.value = p.fraction;
+        progress.bytesPerSecond.value = p.bytesPerSecond;
+      },
+    );
+    activeDownloads.remove(filename);
+    await _recordVerified(filename, sha, total);
+    showToast('Download complete',
+        '$filename · pulled from ${sources.length} sources',
+        tone: ToastTone.success);
+    try {
+      Get.find<ModelController>().refreshDownloaded();
+    } catch (_) {}
+    return 'SUCCESS';
+  }
+
+  /// Stores a verified hash (Hive + sidecar next to the file) so a later
+  /// launch can trust the file without re-reading it.
+  Future<void> _recordVerified(
+      String filename, String sha256, int size) async {
+    final map = _verifiedHashes;
+    map[filename] = {'sha256': sha256, 'size': size};
+    await _hive.setSetting('model_sha256', map);
+    final expected = _persistedExpected()..remove(filename);
+    await _hive.setSetting('model_sha_expected', expected);
+    try {
+      final path = await modelPath(filename);
+      await File('$path.sha256')
+          .writeAsString('{"sha256":"$sha256","size":$size}');
+    } catch (_) {}
+  }
+
+  /// Verifies a finished download once. A mismatch (truncated file, bad peer,
+  /// tampering) deletes it instead of letting the app load it.
+  Future<void> _verifyAfterDownload(String filename) async {
+    final expected =
+        _expectedSha[filename] ?? _persistedExpected()[filename];
+    if (expected is! String || expected.isEmpty) return;
+    final path = await modelPath(filename);
+    final file = File(path);
+    if (!await file.exists()) return;
+    final size = await file.length();
+    final actual = await Isolate.run(() => sha256File(File(path)));
+    if (actual.toLowerCase() != expected.toLowerCase()) {
+      try {
+        await file.delete();
+      } catch (_) {}
+      _expectedSha.remove(filename);
+      _notifyFailure(filename,
+          'SHA-256 mismatch: the file was incomplete or tampered with and '
+          'has been deleted.');
+      try {
+        await Get.find<ModelController>().refreshDownloaded();
+      } catch (_) {}
+      return;
+    }
+    await _recordVerified(filename, actual, size);
   }
 
   Future<String> _directDownload(
@@ -324,6 +526,9 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
         },
       );
       activeDownloads.remove(filename);
+      if (result != 'PAUSED') {
+        await _verifyAfterDownload(filename);
+      }
       return result;
     } catch (e) {
       activeDownloads.remove(filename);

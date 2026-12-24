@@ -28,6 +28,12 @@ class LlamaController implements LlamaFlutterApi {
     int contextSize = 2048,
     int? gpuLayers,
     String? mmprojPath,
+    int? threadsBatch,
+    int? nBatch,
+    int? nUbatch,
+    int? flashAttn,
+    String? kvTypeK,
+    String? kvTypeV,
   }) async {
     if (_isLoading) throw StateError('Already loading');
     final loaded = await _safeIsModelLoaded();
@@ -41,6 +47,12 @@ class LlamaController implements LlamaFlutterApi {
         contextSize: contextSize,
         nGpuLayers: gpuLayers,
         mmprojPath: mmprojPath,
+        nThreadsBatch: threadsBatch,
+        nBatch: nBatch,
+        nUbatch: nUbatch,
+        flashAttn: flashAttn,
+        kvTypeK: kvTypeK,
+        kvTypeV: kvTypeV,
       ));
       return null;
     } on PlatformException catch (e) {

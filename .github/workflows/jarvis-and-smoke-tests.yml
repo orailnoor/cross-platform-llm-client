@@ -1,0 +1,53 @@
+name: Jarvis and smoke tests
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, 'nova/**']
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  jarvis:
+    name: Jarvis API, scheduler and integrations
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      # Match the locally validated Python integration test stack; no API
+      # keys, live devices, VM or deployment access is needed.
+      - name: Install tested Python dependencies
+        run: |
+          python -m pip install \
+            fastapi==0.141.1 starlette==1.6.0 httpx==0.28.1 \
+            pydantic==2.13.4 apscheduler==3.11.4 psutil==7.2.2 \
+            mcp==1.29.0 PyYAML==6.0.3
+      - name: Run Jarvis regression suite
+        run: python -m unittest discover -s jarvis/tests -v
+
+  smoke:
+    name: Android UI and local API smoke harness unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      # Unit tests exercise synthetic UI/SSE fixtures only; neither an Android
+      # device/emulator nor any remote inference call is required.
+      - name: Run smoke harness unit tests
+        run: python -m unittest discover -s tool/ui_smoke -v

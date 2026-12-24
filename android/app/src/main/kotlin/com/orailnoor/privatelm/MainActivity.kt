@@ -6,8 +6,10 @@ import android.app.DownloadManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import android.util.Log
@@ -16,6 +18,7 @@ import android.os.Looper
 import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
+import android.net.wifi.WifiManager
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -36,10 +39,48 @@ class MainActivity : FlutterActivity() {
     private var pendingImportResult: MethodChannel.Result? = null
     private var pendingModelsDir: String? = null
     private val monitoredInAppDownloads = ConcurrentHashMap.newKeySet<Long>()
+    private var multicastLock: WifiManager.MulticastLock? = null
+    private var systemAiChannel: SystemAiChannel? = null
+    private var shizukuChannel: ShizukuChannel? = null
+    private var tarkhEngineChannel: TarkhEngineChannel? = null
+    private val localNetworkRequestCode = 4209
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        requestLocalNetworkPermission()
+    }
+
+    /**
+     * Android 17 (API 37) gates all LAN traffic behind a runtime permission.
+     * Without it, NsdManager registration and multicast in the cluster worker
+     * process die with "Missing local network permission".
+     */
+    private fun requestLocalNetworkPermission() {
+        if (Build.VERSION.SDK_INT < 37) return
+        val permission = "android.permission.ACCESS_LOCAL_NETWORK"
+        if (checkSelfPermission(permission) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(permission), localNetworkRequestCode)
+        }
+    }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        // UDP discovery broadcasts for LAN model share are dropped by the
+        // kernel multicast filter unless a multicast lock is held.
+        try {
+            val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            multicastLock = wifi.createMulticastLock("privatelm_lan_discovery").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        } catch (e: Exception) {
+            Log.w("MainActivity", "Multicast lock unavailable: ${e.message}")
+        }
         importChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, importChannelName)
+        systemAiChannel = SystemAiChannel(flutterEngine.dartExecutor.binaryMessenger)
+        shizukuChannel = ShizukuChannel(this, flutterEngine.dartExecutor.binaryMessenger)
+        tarkhEngineChannel =
+            TarkhEngineChannel(this, flutterEngine.dartExecutor.binaryMessenger)
         importChannel?.setMethodCallHandler { call, result ->
             when (call.method) {
                 "pickAndImportModel" -> {
@@ -225,6 +266,20 @@ class MainActivity : FlutterActivity() {
             }
         }
 
+    }
+
+    override fun onDestroy() {
+        systemAiChannel?.dispose()
+        systemAiChannel = null
+        shizukuChannel?.dispose()
+        shizukuChannel = null
+        multicastLock?.let { lock ->
+            try {
+                if (lock.isHeld) lock.release()
+            } catch (_: Exception) {}
+        }
+        multicastLock = null
+        super.onDestroy()
     }
 
     private fun updatesDir(): File =

@@ -6,16 +6,26 @@ import 'dart:typed_data';
 
 import 'package:get/get.dart';
 import 'package:path_provider/path_provider.dart';
+import 'package:flutter/services.dart' show rootBundle;
 
 import '../controllers/settings_controller.dart';
 import '../core/constants.dart';
 import 'inference_service.dart';
+import 'mesh/mesh_logic.dart';
+import 'mesh_service.dart';
+import 'system_ai_service.dart';
+import 'stop_sequence_filter.dart';
 
 class OpenAiServerService {
   HttpServer? _server;
-  bool _busy = false;
+  bool _starting = false;
+  int _listenerEpoch = 0;
+  Object? _busy;
+  bool _networkBound = false;
+  final _activeStreams = <_SseStream>{};
   String? _apiKey;
   void Function(String)? _onLog;
+  String? _webClientHtml;
 
   bool get isRunning => _server != null;
   String? get localUrl {
@@ -39,32 +49,61 @@ class OpenAiServerService {
     bool allowNetwork = false,
     void Function(String)? onLog,
   }) async {
-    if (_server != null) return;
+    if (_server != null || _starting) return;
     if (allowNetwork && (apiKey == null || apiKey.trim().isEmpty)) {
       throw ArgumentError('An API key is required for network access.');
     }
-    updateApiKey(apiKey);
+    final epoch = ++_listenerEpoch;
+    _starting = true;
+    _networkBound = allowNetwork;
+    _apiKey = _normalizeKey(apiKey);
     _onLog = onLog;
-    _lastReachableAddress = allowNetwork ? await _reachableIpv4Address() : null;
-    _server = await HttpServer.bind(
-      allowNetwork ? InternetAddress.anyIPv4 : InternetAddress.loopbackIPv4,
-      port,
-    );
-    _onLog?.call('Server listening on ${localUrl ?? 'http://localhost:$port'}');
-    unawaited(_serve(_server!));
+    try {
+      _lastReachableAddress = allowNetwork ? await _reachableIpv4Address() : null;
+      final server = await HttpServer.bind(
+        allowNetwork ? InternetAddress.anyIPv4 : InternetAddress.loopbackIPv4,
+        port,
+      );
+      if (epoch != _listenerEpoch) {
+        await server.close(force: true);
+        return;
+      }
+      _server = server;
+      _onLog?.call('Server listening on ${localUrl ?? 'http://localhost:$port'}');
+      unawaited(_serve(server));
+    } catch (_) {
+      _networkBound = false;
+      rethrow;
+    } finally {
+      _starting = false;
+    }
   }
 
   /// Applies a new API key to the running server without a restart.
   void updateApiKey(String? apiKey) {
-    final key = apiKey?.trim();
-    _apiKey = (key == null || key.isEmpty) ? null : key;
+    final key = _normalizeKey(apiKey);
+    // Disabling LAN mode changes settings before the listener is rebound.
+    // Keep the old credential until the old LAN listener has actually closed.
+    if (_networkBound && key == null) return;
+    _apiKey = key;
+  }
+
+  String? _normalizeKey(String? value) {
+    final key = value?.trim();
+    return key == null || key.isEmpty ? null : key;
   }
 
   Future<void> stop() async {
+    ++_listenerEpoch;
     final server = _server;
     _server = null;
+    for (final stream in _activeStreams.toList()) {
+      stream.abort();
+    }
     await server?.close(force: true);
-    _busy = false;
+    _networkBound = false;
+    // The generation lease is released by its own finally block. Clearing it
+    // here can let a newly-started listener overlap an older generation.
     _onLog?.call('Server stopped');
   }
 
@@ -86,6 +125,14 @@ class OpenAiServerService {
       final path = request.uri.path;
       if (request.method == 'GET' && path == '/health') {
         await _json(request, {'status': 'ok'});
+        return;
+      }
+
+      // The bundled chat web client: a browser that opens the server root
+      // gets a chat UI instead of a 404. It talks to the same /v1 API.
+      if (request.method == 'GET' &&
+          (path == '/' || path == '/index.html' || path == '/web')) {
+        await _handleWebClient(request);
         return;
       }
 
@@ -122,6 +169,22 @@ class OpenAiServerService {
       }
 
       await _json(request, {'error': 'Not found'}, status: HttpStatus.notFound);
+    } on _ApiRequestError catch (error) {
+      // Malformed/oversized input is a client error, not a server crash.
+      try {
+        if (error.status == HttpStatus.requestEntityTooLarge ||
+            error.status == HttpStatus.requestTimeout) {
+          await _rejectBody(request, error);
+        } else {
+          request.response.persistentConnection = false;
+          await _json(request, {'error': error.message}, status: error.status);
+        }
+      } catch (_) {
+        // A client that supplied a partial body may already have disconnected.
+        try {
+          await request.response.close();
+        } catch (_) {}
+      }
     } catch (error) {
       _onLog?.call('Request failed: $error');
       try {
@@ -141,7 +204,7 @@ class OpenAiServerService {
 
   bool _isAuthorized(HttpRequest request) {
     final key = _apiKey;
-    if (key == null || key.isEmpty) return true;
+    if (key == null || key.isEmpty) return !_networkBound;
     final header = request.headers.value(HttpHeaders.authorizationHeader) ?? '';
     return _constantTimeEquals(header.trim(), 'Bearer $key');
   }
@@ -159,6 +222,9 @@ class OpenAiServerService {
   Future<void> _handleModels(HttpRequest request) async {
     final inference = Get.find<InferenceService>();
     final hasModel = inference.isModelLoaded.value;
+    final systemAi = _systemAi;
+    final systemReady = _systemAiReady;
+    final meshModels = _meshModels;
     await _json(request, {
       'object': 'list',
       'data': [
@@ -168,15 +234,117 @@ class OpenAiServerService {
             'object': 'model',
             'created': DateTime.now().millisecondsSinceEpoch ~/ 1000,
             'owned_by': 'local',
-          }
+          },
+        if (systemReady && systemAi != null)
+          {
+            'id': _systemModelId,
+            'object': 'model',
+            'created': DateTime.now().millisecondsSinceEpoch ~/ 1000,
+            'owned_by': 'system',
+          },
+        for (final m in meshModels)
+          {
+            'id': _meshModelId(m),
+            'object': 'model',
+            'created': DateTime.now().millisecondsSinceEpoch ~/ 1000,
+            'owned_by': 'mesh:${m.nodeName}',
+          },
       ],
     });
+  }
+
+  // ── Mesh-hosted models ───────────────────────────────────────────────
+
+  MeshClusterService? get _mesh =>
+      Get.isRegistered<MeshClusterService>()
+          ? Get.find<MeshClusterService>()
+          : null;
+
+  /// Models other mesh devices currently offer, so clients of this server
+  /// (OpenCode, the web client, SDKs) can use them too. Image models are
+  /// excluded: the OpenAI endpoints here only serve text/chat.
+  List<MeshHostedModel> get _meshModels {
+    final mesh = _mesh;
+    if (mesh == null || !mesh.clusterEnabled.value) {
+      return const <MeshHostedModel>[];
+    }
+    return MeshLogic.chatHostedModels(
+        mesh.hostedModels.where((m) => !m.isLocal).toList());
+  }
+
+  static const _meshGgufPrefix = 'mesh:gguf:';
+  static const _meshSystemPrefix = 'mesh:system:';
+
+  /// Stable OpenAI-style id for a model hosted on another mesh device.
+  String _meshModelId(MeshHostedModel m) =>
+      '${m.isSystem ? _meshSystemPrefix : _meshGgufPrefix}${m.modelName}';
+
+  bool _isMeshModelId(String? id) =>
+      id != null &&
+      (id.startsWith(_meshGgufPrefix) || id.startsWith(_meshSystemPrefix));
+
+  MeshHostedModel? _findMeshModel(String id) {
+    for (final m in _meshModels) {
+      if (_meshModelId(m) == id) return m;
+    }
+    return null;
+  }
+
+  // ── System AI (Gemini Nano / Apple Intelligence) ─────────────────────
+
+  SystemAiService? get _systemAi =>
+      Get.isRegistered<SystemAiService>() ? Get.find<SystemAiService>() : null;
+
+  bool get _systemAiReady {
+    final service = _systemAi;
+    if (service == null || !service.isSupportedPlatform) return false;
+    return service.availability.value?.available ?? false;
+  }
+
+  /// Stable OpenAI-style model id for the platform's built-in model,
+  /// e.g. `gemini-nano` or `apple-intelligence`.
+  String get _systemModelId {
+    final name = _systemAi?.platformEngineName ?? 'System AI';
+    return name
+        .toLowerCase()
+        .replaceAll(RegExp(r'[^a-z0-9]+'), '-')
+        .replaceAll(RegExp(r'^-+|-+$'), '');
+  }
+
+  bool _isSystemModel(String? name) {
+    if (name == null || name.trim().isEmpty) return false;
+    final normalized = name
+        .toLowerCase()
+        .replaceAll(RegExp(r'[^a-z0-9]+'), '-')
+        .replaceAll(RegExp(r'^-+|-+$'), '');
+    return normalized == _systemModelId ||
+        normalized == 'system-ai' ||
+        normalized.startsWith('gemini-nano') ||
+        normalized.startsWith('apple-intelligence');
+  }
+
+  /// Serves the bundled chat web client at the server root. No key is
+  /// needed to load the page (it's a client, not model output); the page
+  /// itself asks for the key when the API requires one.
+  Future<void> _handleWebClient(HttpRequest request) async {
+    final html = _webClientHtml ??=
+        await rootBundle.loadString('assets/web_client.html');
+    final response = request.response;
+    _addCorsHeaders(response);
+    response.statusCode = HttpStatus.ok;
+    response.headers.contentType =
+        ContentType('text', 'html', charset: 'utf-8');
+    response.headers.set(HttpHeaders.cacheControlHeader, 'no-cache');
+    response.write(html);
+    await response.close();
   }
 
   Future<void> _handleCapabilities(HttpRequest request) async {
     final inference = Get.find<InferenceService>();
     final hasModel = inference.isModelLoaded.value;
     final isLiteRt = hasModel && inference.loadedModelRuntime.value == 'litert';
+    final meshModels = _meshModels;
+    final textReady = hasModel || _systemAiReady || meshModels.isNotEmpty;
     await _json(request, {
       'server': 'AI Chat Local OpenAI API',
       'running': true,
@@ -184,25 +352,46 @@ class OpenAiServerService {
       'runtime': inference.loadedModelRuntime.value,
       'requires_litert': false,
       'capabilities': {
-        'text': hasModel,
+        'text': textReady,
         'image': isLiteRt && inference.isVisionLoaded.value,
         'audio': isLiteRt,
-        'streaming': hasModel,
+        'streaming': textReady,
         'gguf': hasModel && !isLiteRt,
+        'mesh': meshModels.isNotEmpty,
       },
+      'mesh_models': [for (final m in meshModels) _meshModelId(m)],
+      'system_model': _systemAiReady ? _systemModelId : null,
     });
   }
 
   Future<void> _handleChatCompletions(HttpRequest request) async {
+    final body = await _readJson(request);
+    final requestedModel = _requestedModel(body);
     final inference = Get.find<InferenceService>();
-    if (!await _acquire(request, inference)) return;
+    // A model hosted on another mesh device: forward the prompt there.
+    if (_isMeshModelId(requestedModel)) {
+      await _handleMeshChatCompletions(request, body, requestedModel!);
+      return;
+    }
+    final systemAi = _systemAi;
+    // The built-in model serves the request when the client names it, or
+    // when no GGUF is loaded but Gemini Nano / Apple Intelligence is ready.
+    final useSystemAi = systemAi != null &&
+        systemAi.isSupportedPlatform &&
+        (_isSystemModel(requestedModel) ||
+            (!inference.isModelLoaded.value && _systemAiReady));
+    if (useSystemAi) {
+      await _handleSystemChatCompletions(request, body, systemAi);
+      return;
+    }
+    final lease = await _acquire(request, inference);
+    if (lease == null) return;
     final tempFiles = <File>[];
     try {
-      final body = await _readJson(request);
       // One model is loaded at a time, and clients (PC chat apps, editors)
       // often send their own model name: serve the loaded model regardless,
       // as llama-server and LM Studio do.
-      final model = (body['model'] as String?)?.trim();
+      final model = requestedModel;
       if (model != null &&
           model.isNotEmpty &&
           model != inference.loadedModelName.value) {
@@ -237,31 +426,248 @@ class OpenAiServerService {
           await _interrupted(request);
           return;
         }
+        if (await _reportModelError(request, text)) return;
         await _json(
             request, _chatResponse(inference.loadedModelName.value, text));
       }
     } finally {
-      _busy = false;
+      _release(lease);
       await _deleteFiles(tempFiles);
     }
   }
 
-  /// Claims the model for one request. Rejects before the body is read when
-  /// a server request or an in-app generation is already running, and marks
-  /// the server busy synchronously so concurrent requests can't both pass.
-  Future<bool> _acquire(HttpRequest request, InferenceService inference) async {
+  /// Serves a chat completion from a model hosted on another mesh device,
+  /// routed through this device's mesh link (`mesh.generateRemoteTo`).
+  Future<void> _handleMeshChatCompletions(
+    HttpRequest request,
+    Map<String, dynamic> body,
+    String modelId,
+  ) async {
+    final mesh = _mesh;
+    if (mesh == null || !mesh.clusterEnabled.value) {
+      await _json(request, {'error': 'The device mesh is turned off'},
+          status: HttpStatus.serviceUnavailable);
+      return;
+    }
+    final hosted = _findMeshModel(modelId);
+    if (hosted == null) {
+      await _json(
+          request,
+          {'error': 'Model is not hosted in the mesh right now: $modelId'},
+          status: HttpStatus.notFound);
+      return;
+    }
+    final tempFiles = <File>[];
+    try {
+      final parsed = await _parseChatRequest(body, tempFiles);
+      if (parsed.error != null) {
+        await _json(request, {'error': parsed.error},
+            status: HttpStatus.badRequest);
+        return;
+      }
+      if (parsed.imagePath != null || parsed.audioPath != null) {
+        await _json(
+            request,
+            {'error': 'Attachments are not supported for mesh-hosted models'},
+            status: HttpStatus.badRequest);
+        return;
+      }
+      final maxTokens = _maxTokens(body);
+      final stop = _stop(body);
+      if (body['stream'] == true) {
+        await _streamMeshChatResponse(
+            request, mesh, hosted, modelId, parsed, maxTokens, stop);
+      } else {
+        final text = await mesh.generateRemoteTo(
+          nodeId: hosted.nodeId,
+          systemMode: hosted.isSystem,
+          modelName: hosted.modelName,
+          prompt: parsed.prompt,
+          systemPrompt: parsed.systemPrompt,
+          conversationHistory: parsed.history,
+          maxTokens: maxTokens,
+        );
+        if (await _reportModelError(request, text)) return;
+        await _json(request, _chatResponse(modelId, _applyStop(text, stop)));
+      }
+    } on _ApiRequestError {
+      rethrow;
+    } catch (e) {
+      await _json(request, {'error': '$e'},
+          status: HttpStatus.badGateway);
+    } finally {
+      await _deleteFiles(tempFiles);
+    }
+  }
+
+  Future<void> _streamMeshChatResponse(
+    HttpRequest request,
+    MeshClusterService mesh,
+    MeshHostedModel hosted,
+    String modelId,
+    _ParsedChatRequest parsed,
+    int? maxTokens,
+    List<String> stop,
+  ) async {
+    final sse = await _openStream(request, onDisconnect: () {});
+    final writer = _CompletionStreamWriter(
+      sse, id: 'chatcmpl-${_id()}', model: modelId, chat: true, stops: stop,
+    );
+    try {
+      final result = await mesh.generateRemoteTo(
+        nodeId: hosted.nodeId,
+        systemMode: hosted.isSystem,
+        modelName: hosted.modelName,
+        prompt: parsed.prompt,
+        systemPrompt: parsed.systemPrompt,
+        conversationHistory: parsed.history,
+        maxTokens: maxTokens,
+        onToken: writer.token,
+      );
+      writer.finish(result, errorType: 'mesh_error');
+    } catch (e) {
+      _onLog?.call('Mesh generation failed: $e');
+      writer.error('Mesh generation failed: $e', 'mesh_error');
+    } finally {
+      await _closeStream(sse);
+    }
+  }
+
+  /// Serves a chat completion with the platform's built-in model
+  /// (Gemini Nano on Android, Apple Intelligence on Apple devices).
+  Future<void> _handleSystemChatCompletions(
+    HttpRequest request,
+    Map<String, dynamic> body,
+    SystemAiService system,
+  ) async {
+    var availability = system.availability.value;
+    // A cached "unavailable" may be stale (the model was installed since).
+    if (availability == null || !availability.available) {
+      availability = await system.refreshAvailability();
+    }
+    if (!availability.available) {
+      await _json(request, {'error': availability.label},
+          status: HttpStatus.serviceUnavailable);
+      return;
+    }
+    if (_busy != null || system.isGenerating.value) {
+      await _json(request, {'error': 'Model is busy'}, status: 429);
+      return;
+    }
+    final tempFiles = <File>[];
+    final lease = _busy = Object();
+    try {
+      final parsed = await _parseChatRequest(body, tempFiles);
+      if (parsed.error != null) {
+        await _json(request, {'error': parsed.error},
+            status: HttpStatus.badRequest);
+        return;
+      }
+      if (parsed.imagePath != null || parsed.audioPath != null) {
+        await _json(
+            request,
+            {'error': '${system.platformEngineName} supports text only'},
+            status: HttpStatus.badRequest);
+        return;
+      }
+      final maxTokens = _maxTokens(body);
+      final stop = _stop(body);
+      if (body['stream'] == true) {
+        await _streamSystemChatResponse(request, system, parsed, maxTokens, stop);
+      } else {
+        final text = await system.generate(
+          prompt: parsed.prompt,
+          systemPrompt: parsed.systemPrompt,
+          conversationHistory: parsed.history,
+          maxTokens: maxTokens,
+        );
+        if (text.startsWith('ERROR:')) {
+          await _json(request, {'error': text.substring(6).trim()},
+              status: HttpStatus.serviceUnavailable);
+          return;
+        }
+        await _json(request, _chatResponse(_systemModelId, _applyStop(text, stop)));
+      }
+    } finally {
+      _release(lease);
+      await _deleteFiles(tempFiles);
+    }
+  }
+
+  Future<void> _streamSystemChatResponse(
+    HttpRequest request,
+    SystemAiService system,
+    _ParsedChatRequest parsed,
+    int? maxTokens,
+    List<String> stop,
+  ) async {
+    final sse = await _openStream(request, onDisconnect: () {
+      if (system.isGenerating.value) {
+        unawaited(system.cancel().catchError((_) {}));
+      }
+    });
+    final writer = _CompletionStreamWriter(
+      sse, id: 'chatcmpl-${_id()}', model: _systemModelId, chat: true, stops: stop,
+    );
+    try {
+      final result = await system.generate(
+        prompt: parsed.prompt,
+        systemPrompt: parsed.systemPrompt,
+        conversationHistory: parsed.history,
+        maxTokens: maxTokens,
+        onToken: writer.token,
+      );
+      writer.finish(result, errorType: 'system_ai');
+    } catch (e) {
+      _onLog?.call('System AI generation failed: $e');
+      writer.error('System AI generation failed', 'system_ai');
+    } finally {
+      await _closeStream(sse);
+    }
+  }
+
+  /// Claims the local model synchronously. A lease is released only by the
+  /// request that acquired it, even if the HTTP server is stopped/restarted.
+  Future<Object?> _acquire(HttpRequest request, InferenceService inference) async {
     final modelError = _localModelError(inference);
     if (modelError != null) {
       await _json(request, {'error': modelError},
           status: HttpStatus.badRequest);
-      return false;
+      return null;
     }
-    if (_busy || inference.isGenerating.value) {
+    if (_busy != null || inference.isGenerating.value) {
       await _json(request, {'error': 'Model is busy'}, status: 429);
-      return false;
+      return null;
     }
-    _busy = true;
+    return _busy = Object();
+  }
+
+  void _release(Object lease) {
+    if (identical(_busy, lease)) _busy = null;
+  }
+
+  Future<bool> _reportModelError(HttpRequest request, String result) async {
+    if (!result.startsWith('ERROR:')) return false;
+    await _json(request, {'error': result.substring(6).trim()},
+        status: HttpStatus.serviceUnavailable);
     return true;
+  }
+
+  String _applyStop(String text, List<String> stop) {
+    final filter = StopSequenceFilter(stop);
+    filter.add(text);
+    return filter.text;
+  }
+
+  String? _requestedModel(Map<String, dynamic> body) {
+    final raw = body['model'];
+    if (raw != null && raw is! String) {
+      throw const _ApiRequestError(HttpStatus.badRequest, 'model must be a string');
+    }
+    if (body['stream'] != null && body['stream'] is! bool) {
+      throw const _ApiRequestError(HttpStatus.badRequest, 'stream must be a boolean');
+    }
+    return (raw as String?)?.trim();
   }
 
   Future<void> _interrupted(HttpRequest request) => _json(
@@ -282,7 +688,14 @@ class OpenAiServerService {
 
   int? _maxTokens(Map<String, dynamic> body) {
     final raw = body['max_completion_tokens'] ?? body['max_tokens'];
-    return raw is num && raw > 0 ? raw.toInt() : null;
+    if (raw == null) return null;
+    if (raw is! num || !raw.isFinite || raw <= 0 ||
+        raw != raw.truncateToDouble() || raw > 0x7fffffff) {
+      throw const _ApiRequestError(
+        HttpStatus.badRequest, 'max_tokens must be a positive integer',
+      );
+    }
+    return raw.toInt();
   }
 
   Future<void> _deleteFiles(List<File> files) async {
@@ -295,9 +708,23 @@ class OpenAiServerService {
 
   Future<void> _handleCompletions(HttpRequest request) async {
     final inference = Get.find<InferenceService>();
-    if (!await _acquire(request, inference)) return;
+    final lease = await _acquire(request, inference);
+    if (lease == null) return;
     try {
       final body = await _readJson(request);
+      final requestedModel = _requestedModel(body);
+      // Mesh models are chat models; the completions endpoint only serves
+      // the local model, so never let such an id look routable here.
+      if (_isMeshModelId(requestedModel)) {
+        await _json(
+            request,
+            {
+              'error': 'Model "$requestedModel" is a mesh chat model; use '
+                  '/v1/chat/completions.'
+            },
+            status: HttpStatus.badRequest);
+        return;
+      }
       final prompt = body['prompt'];
       if (prompt is! String || prompt.trim().isEmpty) {
         await _json(request, {'error': 'prompt is required'},
@@ -323,6 +750,7 @@ class OpenAiServerService {
           await _interrupted(request);
           return;
         }
+        if (await _reportModelError(request, text)) return;
         await _json(request, {
           'id': 'cmpl-${_id()}',
           'object': 'text_completion',
@@ -334,7 +762,7 @@ class OpenAiServerService {
         });
       }
     } finally {
-      _busy = false;
+      _release(lease);
     }
   }
 
@@ -354,6 +782,11 @@ class OpenAiServerService {
       return _ParsedChatRequest.error('messages must be a non-empty array');
     }
 
+    final last = rawMessages.last;
+    if (last is! Map || last['role'] != 'user') {
+      return _ParsedChatRequest.error('last message must have the user role');
+    }
+
     final systemParts = <String>[];
     final history = <Map<String, String>>[];
     var lastUserText = '';
@@ -366,17 +799,28 @@ class OpenAiServerService {
         return _ParsedChatRequest.error('message[$i] must be an object');
       }
       final role = '${raw['role'] ?? ''}';
-      if (role != 'system' && role != 'user' && role != 'assistant') {
+      if (role != 'system' && role != 'developer' &&
+          role != 'user' && role != 'assistant') {
         return _ParsedChatRequest.error('message[$i].role is unsupported');
       }
       final contentResult = await _parseContent(raw['content'], tempFiles);
       if (contentResult.error != null) {
         return _ParsedChatRequest.error(contentResult.error!);
       }
+      if ((imagePath != null && contentResult.imagePath != null) ||
+          (audioPath != null && contentResult.audioPath != null)) {
+        return _ParsedChatRequest.error(
+          'only one image and one audio file are supported per request',
+        );
+      }
+      if (role != 'user' &&
+          (contentResult.imagePath != null || contentResult.audioPath != null)) {
+        return _ParsedChatRequest.error('attachments must be in user messages');
+      }
       imagePath ??= contentResult.imagePath;
       audioPath ??= contentResult.audioPath;
 
-      if (role == 'system') {
+      if (role == 'system' || role == 'developer') {
         if (contentResult.text.trim().isNotEmpty) {
           systemParts.add(contentResult.text.trim());
         }
@@ -439,7 +883,14 @@ class OpenAiServerService {
               'only one audio file is supported per request');
         }
         final raw = part[type == 'input_audio' ? 'input_audio' : 'audio_url'];
-        final data = raw is Map ? '${raw['data'] ?? raw['url'] ?? ''}' : '';
+        var data = raw is Map ? '${raw['data'] ?? raw['url'] ?? ''}' : '';
+        if (type == 'input_audio' && raw is Map && !data.startsWith('data:')) {
+          final format = raw['format'];
+          if (format != 'wav' && format != 'mp3') {
+            return _ContentResult.error('input_audio.format must be wav or mp3');
+          }
+          data = 'data:audio/$format;base64,$data';
+        }
         final file = await _dataUrlToTempFile(data, 'audio');
         if (file.error != null) return _ContentResult.error(file.error!);
         audioPath = file.path;
@@ -476,6 +927,9 @@ class OpenAiServerService {
     } catch (_) {
       return _TempFileResult.error('$kind input has invalid base64');
     }
+    if (bytes.isEmpty) {
+      return _TempFileResult.error('$kind input is empty');
+    }
     if (bytes.length > maxDecodedAttachmentBytes) {
       return _TempFileResult.error('$kind input is too large');
     }
@@ -503,75 +957,39 @@ class OpenAiServerService {
     int? maxTokens,
     List<String> stop,
   ) async {
-    final response = request.response;
-    _addCorsHeaders(response);
-    final id = 'chatcmpl-${_id()}';
-    final created = DateTime.now().millisecondsSinceEpoch ~/ 1000;
-    var emitted = false;
-    final sse = await _SseStream.open(response, onDisconnect: () {
+    final sse = await _openStream(request, onDisconnect: () {
       if (inference.generationSource.value == 'server') {
-        unawaited(inference.stopGeneration());
+        unawaited(inference.stopGeneration().catchError((_) {}));
       }
     });
-
-    void emit(String token) {
-      emitted = true;
-      sse.event({
-        'id': id,
-        'object': 'chat.completion.chunk',
-        'created': created,
-        'model': inference.loadedModelName.value,
-        'choices': [
-          {
-            'index': 0,
-            'delta': {'content': token},
-            'finish_reason': null,
-          }
-        ],
-      });
-    }
-
-    final stopsBefore = inference.stopCount;
-    final result = await inference.generate(
-      prompt: parsed.prompt,
-      systemPrompt: parsed.systemPrompt ??
-          _defaultSystemPrompt(inference.loadedModelName.value),
-      conversationHistory: parsed.history,
-      source: 'server',
-      imagePath: parsed.imagePath,
-      audioPath: parsed.audioPath,
-      maxTokens: maxTokens,
-      stopSequences: stop,
-      onToken: emit,
+    final model = inference.loadedModelName.value;
+    final writer = _CompletionStreamWriter(
+      sse, id: 'chatcmpl-${_id()}', model: model, chat: true,
     );
-    await _finishStream(sse, inference, stopsBefore,
-        emitted ? null : result, emit);
-  }
-
-  /// Ends an SSE stream: reports an interruption as an error event rather
-  /// than a normal [DONE], so clients don't mistake a partial answer for a
-  /// complete one.
-  Future<void> _finishStream(
-    _SseStream sse,
-    InferenceService inference,
-    int stopsBefore,
-    String? unemittedResult,
-    void Function(String) emit,
-  ) async {
-    if (inference.stopCount != stopsBefore) {
-      sse.event({
-        'error': {
-          'message': 'Generation was interrupted',
-          'type': 'interrupted',
-        }
-      });
-    } else {
-      if (unemittedResult != null && unemittedResult.isNotEmpty) {
-        emit(unemittedResult);
+    try {
+      final stopsBefore = inference.stopCount;
+      final result = await inference.generate(
+        prompt: parsed.prompt,
+        systemPrompt: parsed.systemPrompt ?? _defaultSystemPrompt(model),
+        conversationHistory: parsed.history,
+        source: 'server',
+        imagePath: parsed.imagePath,
+        audioPath: parsed.audioPath,
+        maxTokens: maxTokens,
+        stopSequences: stop,
+        onToken: writer.token,
+      );
+      if (inference.stopCount != stopsBefore) {
+        writer.error('Generation was interrupted', 'interrupted');
+      } else {
+        writer.finish(result);
       }
-      sse.raw('data: [DONE]\n\n');
+    } catch (e) {
+      _onLog?.call('Local generation failed: $e');
+      writer.error('Local generation failed', 'model_error');
+    } finally {
+      await _closeStream(sse);
     }
-    await sse.close();
   }
 
   Future<void> _streamCompletionResponse(
@@ -581,41 +999,52 @@ class OpenAiServerService {
     int? maxTokens,
     List<String> stop,
   ) async {
-    final response = request.response;
-    _addCorsHeaders(response);
-    final id = 'cmpl-${_id()}';
-    final created = DateTime.now().millisecondsSinceEpoch ~/ 1000;
-    var emitted = false;
-    final sse = await _SseStream.open(response, onDisconnect: () {
+    final sse = await _openStream(request, onDisconnect: () {
       if (inference.generationSource.value == 'server') {
-        unawaited(inference.stopGeneration());
+        unawaited(inference.stopGeneration().catchError((_) {}));
       }
     });
-
-    void emit(String token) {
-      emitted = true;
-      sse.event({
-        'id': id,
-        'object': 'text_completion',
-        'created': created,
-        'model': inference.loadedModelName.value,
-        'choices': [
-          {'index': 0, 'text': token, 'finish_reason': null}
-        ],
-      });
-    }
-
-    final stopsBefore = inference.stopCount;
-    final result = await inference.generate(
-      prompt: prompt,
-      systemPrompt: _defaultSystemPrompt(inference.loadedModelName.value),
-      source: 'server',
-      maxTokens: maxTokens,
-      stopSequences: stop,
-      onToken: emit,
+    final model = inference.loadedModelName.value;
+    final writer = _CompletionStreamWriter(
+      sse, id: 'cmpl-${_id()}', model: model, chat: false,
     );
-    await _finishStream(sse, inference, stopsBefore,
-        emitted ? null : result, emit);
+    try {
+      final stopsBefore = inference.stopCount;
+      final result = await inference.generate(
+        prompt: prompt,
+        systemPrompt: _defaultSystemPrompt(model),
+        source: 'server',
+        maxTokens: maxTokens,
+        stopSequences: stop,
+        onToken: writer.token,
+      );
+      if (inference.stopCount != stopsBefore) {
+        writer.error('Generation was interrupted', 'interrupted');
+      } else {
+        writer.finish(result);
+      }
+    } catch (e) {
+      _onLog?.call('Local generation failed: $e');
+      writer.error('Local generation failed', 'model_error');
+    } finally {
+      await _closeStream(sse);
+    }
+  }
+
+  Future<_SseStream> _openStream(
+    HttpRequest request, {
+    required void Function() onDisconnect,
+  }) async {
+    final response = request.response;
+    _addCorsHeaders(response);
+    final stream = await _SseStream.open(response, onDisconnect: onDisconnect);
+    _activeStreams.add(stream);
+    return stream;
+  }
+
+  Future<void> _closeStream(_SseStream stream) async {
+    _activeStreams.remove(stream);
+    await stream.close();
   }
 
   Map<String, dynamic> _chatResponse(String model, String text) {
@@ -635,19 +1064,48 @@ class OpenAiServerService {
   }
 
   Future<Map<String, dynamic>> _readJson(HttpRequest request) async {
+    const tooLarge = _ApiRequestError(
+      HttpStatus.requestEntityTooLarge, 'Request body is too large',
+    );
+    if (request.contentLength > maxBodyBytes) throw tooLarge;
     final builder = BytesBuilder(copy: false);
-    await for (final chunk in request) {
-      builder.add(chunk);
-      if (builder.length > maxBodyBytes) {
-        throw const HttpException('Request body is too large');
+    try {
+      await for (final chunk in request.timeout(const Duration(seconds: 30))) {
+        if (builder.length + chunk.length > maxBodyBytes) throw tooLarge;
+        builder.add(chunk);
       }
+      final decoded = jsonDecode(utf8.decode(builder.takeBytes()));
+      if (decoded is! Map<String, dynamic>) {
+        throw const FormatException('JSON body must be an object');
+      }
+      return decoded;
+    } on FormatException {
+      throw const _ApiRequestError(HttpStatus.badRequest, 'Invalid JSON object');
+    } on TimeoutException {
+      throw const _ApiRequestError(HttpStatus.requestTimeout, 'Request body timed out');
     }
-    final body = utf8.decode(builder.takeBytes());
-    final decoded = jsonDecode(body);
-    if (decoded is! Map<String, dynamic>) {
-      throw const FormatException('JSON body must be an object');
+  }
+
+  // HttpServer normally drains an unread request before sending a response.
+  // For an oversized or stalled upload, detach and close the connection
+  // instead of waiting for attacker-controlled data to finish arriving.
+  Future<void> _rejectBody(HttpRequest request, _ApiRequestError error) async {
+    final response = request.response;
+    final payload = utf8.encode(jsonEncode({'error': error.message}));
+    _addCorsHeaders(response);
+    response.statusCode = error.status;
+    response.headers.contentType = ContentType.json;
+    response.headers.chunkedTransferEncoding = false;
+    response.headers.contentLength = payload.length;
+    response.persistentConnection = false;
+    final socket = await response.detachSocket(writeHeaders: true);
+    try {
+      socket.add(payload);
+      await socket.flush().timeout(const Duration(seconds: 2));
+      await socket.close().timeout(const Duration(seconds: 2));
+    } finally {
+      socket.destroy();
     }
-    return decoded;
   }
 
   Future<void> _json(
@@ -723,6 +1181,10 @@ class _SseStream {
       onError: (_) => _disconnect(),
       cancelOnError: true,
     );
+    unawaited(_socket.done.then<void>(
+      (_) => _disconnect(),
+      onError: (Object _, StackTrace __) => _disconnect(),
+    ));
   }
 
   static Future<_SseStream> open(
@@ -760,6 +1222,12 @@ class _SseStream {
     if (_disconnected) return;
     _disconnected = true;
     if (!_closed) _onDisconnect();
+  }
+
+  void abort() {
+    _disconnect();
+    _closed = true;
+    _socket.destroy();
   }
 
   Future<void> close() async {
@@ -823,4 +1291,92 @@ class _TempFileResult {
   _TempFileResult.error(this.error) : file = null;
 
   String get path => file!.path;
+}
+
+class _ApiRequestError implements Exception {
+  final int status;
+  final String message;
+  const _ApiRequestError(this.status, this.message);
+}
+
+/// The response shape is shared by all three backends, so OpenAI clients get
+/// role, content and a terminal finish_reason event (then [DONE]) regardless
+/// of whether the answer was produced by a local, system or mesh model.
+class _CompletionStreamWriter {
+  _CompletionStreamWriter(
+    this._sse, {
+    required this.id,
+    required this.model,
+    required this.chat,
+    List<String> stops = const [],
+  }) : _filter = StopSequenceFilter(stops);
+
+  final _SseStream _sse;
+  final String id;
+  final String model;
+  final bool chat;
+  final StopSequenceFilter _filter;
+  final _received = StringBuffer();
+  final int _created = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+  bool _roleSent = false;
+
+  void _chunk({String? content, bool role = false, String? reason}) {
+    _sse.event({
+      'id': id,
+      'object': chat ? 'chat.completion.chunk' : 'text_completion',
+      'created': _created,
+      'model': model,
+      'choices': [
+        {
+          'index': 0,
+          if (chat)
+            'delta': {
+              if (role) 'role': 'assistant',
+              if (content != null) 'content': content,
+            }
+          else
+            'text': content ?? '',
+          'finish_reason': reason,
+        },
+      ],
+    });
+  }
+
+  void _role() {
+    if (!chat || _roleSent) return;
+    _roleSent = true;
+    _chunk(role: true);
+  }
+
+  void _content(String text) {
+    if (text.isEmpty) return;
+    _role();
+    _chunk(content: text);
+  }
+
+  void token(String text) {
+    if (text.isEmpty || _filter.stopped) return;
+    _received.write(text);
+    _content(_filter.add(text));
+  }
+
+  void finish(String result, {String errorType = 'model_error'}) {
+    if (result.startsWith('ERROR:')) {
+      error(result.substring(6).trim(), errorType);
+      return;
+    }
+    final streamed = _received.toString();
+    if (!_filter.stopped && result.startsWith(streamed)) {
+      token(result.substring(streamed.length));
+    }
+    _content(_filter.flush());
+    _role();
+    _chunk(reason: 'stop');
+    _sse.raw('data: [DONE]\n\n');
+  }
+
+  void error(String message, String type) {
+    // No successful finish or [DONE] after an error/partial generation.
+    _sse.event({'error': {'message': message, 'type': type}});
+  }
 }

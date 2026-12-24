@@ -1,0 +1,243 @@
+# ONE Flutter app (lib/main.dart) -> ALL platforms, SAME repo, MAIN TREE.
+# Android + iOS + macOS + Windows + Linux. Test artifacts (Android debug-signed; iOS unsigned).
+# macOS 14 runners were retired by GitHub; iOS and macOS use macos-latest.
+name: flint-app-all-platforms
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, 'nova/**']
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FLUTTER_VERSION: '3.47.9'   # match release.yml
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: Flutter analysis and unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      - run: flutter analyze --no-fatal-warnings --no-fatal-infos lib test
+      - run: flutter test
+
+  android:
+    name: Android (test APK + test AAB; debug-signed)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+      - name: Install Android SDK platform 38
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-38.0-beta1" "build-tools;36.0.0"
+          # AGP resolves compileSdk 38 to the Android 18 platform package
+          # (version 38.0). The beta ships under the id "platforms;android-38.0-beta1",
+          # so relocate it to the expected folder and fix the package metadata.
+          if [ -d "$ANDROID_HOME/platforms/android-38.0-beta1" ]; then
+            mv "$ANDROID_HOME/platforms/android-38.0-beta1" "$ANDROID_HOME/platforms/android-38.0"
+            sed -i 's#platforms;android-38.0-beta1#platforms;android-38.0#' "$ANDROID_HOME/platforms/android-38.0/package.xml"
+            printf '%s\n' 'Pkg.Desc=Android SDK Platform 38.0' 'Pkg.UserSrc=false' 'Platform.Version=38.0' 'Platform.CodeName=' 'Pkg.Revision=1' 'AndroidVersion.ApiLevel=38' 'AndroidVersion.CodeName=' 'AndroidVersion.ExtensionLevel=25' 'AndroidVersion.IsBaseSdk=true' 'AndroidVersion.PreviewSdkInt=0' 'AndroidVersion.BetaVersion=0' 'Layoutlib.Api=15' 'Layoutlib.Revision=1' 'Platform.MinToolsRev=22' > "$ANDROID_HOME/platforms/android-38.0/source.properties"
+          fi
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      - run: flutter build apk --debug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: build/app/outputs/flutter-apk/app-debug.apk
+          if-no-files-found: error
+      # The release variant is checked too, but this AAB is for testing only.
+      # Let compilation/signing failures fail CI rather than hiding them.
+      - name: Build test AAB (debug key)
+        run: flutter build appbundle --release
+        env:
+          PRIVATELM_ALLOW_DEBUG_RELEASE_SIGNING: 'true'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-test-aab-debug-signed
+          path: build/app/outputs/bundle/release/app-release.aab
+          if-no-files-found: error
+      # Use release.yml with the persistent release keystore for distributable Android packages.
+
+  ios:
+    name: iOS (unsigned IPA)
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      - name: Build Tarkh engine for iOS
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/tarkh" && cd "$RUNNER_TEMP/tarkh"
+          git init -q
+          git remote add origin https://github.com/RubenTorney/tarkh
+          git fetch -q --depth 1 origin da22d06d52ca565d2516dbdec007c58e049e956a
+          git checkout -q FETCH_HEAD
+          TARKH_REPO="$RUNNER_TEMP/tarkh" bash "$GITHUB_WORKSPACE/tool/build_tarkh_apple.sh"
+      - name: Build vendored llama.cpp for iOS
+        run: |
+          command -v cmake >/dev/null || brew install cmake
+          command -v ninja >/dev/null || brew install ninja
+          bash local_plugins/llama_flutter_android/scripts/build_llama_ios.sh
+      - run: flutter build ios --release --no-codesign
+      - name: package unsigned IPA
+        run: |
+          set -e; APP=build/ios/iphoneos/Runner.app; test -d "$APP"
+          rm -rf build/ipa && mkdir -p build/ipa/Payload
+          cp -R "$APP" build/ipa/Payload/Runner.app
+          ( cd build/ipa && zip -qry ../PrivateLM-ios-unsigned.ipa Payload )
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-unsigned-ipa
+          path: build/PrivateLM-ios-unsigned.ipa
+          if-no-files-found: error
+      # installing needs re-signing (Sideloadly / AltStore / Apple ID); bundle com.orailnoor.privatelm
+
+  macos:
+    name: macOS (.app)
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      # Stable Diffusion's native submodule is only built on Android and iOS.
+      - uses: actions/checkout@v4
+        with:
+          submodules: false
+          persist-credentials: false
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      - run: flutter build macos --release
+      - name: zip .app
+        run: |
+          set -euo pipefail
+          mkdir -p build/out
+          test -n "$(find build/macos/Build/Products/Release -maxdepth 1 -name '*.app' -type d -print -quit)"
+          ( cd build/macos/Build/Products/Release && zip -qry "$GITHUB_WORKSPACE/build/out/macos-app.zip" . )
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-app
+          path: build/out/macos-app.zip
+          if-no-files-found: error
+      # macOS release distribution needs codesigning + notarization (not done here).
+
+  windows:
+    name: Windows (.exe bundle)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      # The Android/iOS SD submodule (and CUTLASS) is not part of this desktop build.
+      - name: Enable long Git paths before checkout
+        shell: pwsh
+        run: git config --global core.longpaths true
+      - uses: actions/checkout@v4
+        with:
+          submodules: false
+          persist-credentials: false
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      - run: flutter build windows --release
+        env:
+          # CMake 4 rejects cmake_minimum_required(<3.5); the bundled
+          # Firebase C++ SDK still declares an old minimum.
+          CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+      - name: zip bundle
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dst = "build\out"; New-Item -ItemType Directory -Force -Path $dst | Out-Null
+          if (-not (Test-Path "build\windows\x64\runner\Release\privatelm.exe" -PathType Leaf)) { throw "Windows executable missing" }
+          Compress-Archive -Path "build\windows\x64\runner\Release\*" -DestinationPath "$dst\windows-app.zip" -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-app
+          path: build/out/windows-app.zip
+          if-no-files-found: error
+
+  linux:
+    name: Linux (bundle)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      # Stable Diffusion's native submodule is only built on Android and iOS.
+      - uses: actions/checkout@v4
+        with:
+          submodules: false
+          persist-credentials: false
+      - name: Install GTK/Ninja and Vulkan toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev libstdc++-12-dev \
+            libvulkan-dev vulkan-tools spirv-headers spirv-tools glslc
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      - run: flutter build linux --release
+        env:
+          PLM_PORTABLE_BUILD: '1'
+      - name: tar bundle
+        run: |
+          test -x build/linux/x64/release/bundle/privatelm
+          mkdir -p build/out
+          tar -C build/linux/x64/release/bundle -czf build/out/linux-app.tar.gz .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-app
+          path: build/out/linux-app.tar.gz
+          if-no-files-found: error
+
+  # Local AI: register the laptop's Flint server inside the app.
+  #   ./tool/register_flint_server.sh   (this repo)
+  # app base URL e.g. http://<laptop-ip>:8090/v1 (router) or :8081 (node)

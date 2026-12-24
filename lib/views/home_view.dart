@@ -3,33 +3,53 @@ import 'package:get/get.dart';
 import 'package:google_fonts/google_fonts.dart';
 import '../controllers/home_controller.dart';
 import '../widgets/chat_drawer.dart';
+import 'agent_view.dart';
+import 'apps_view.dart';
 import 'chat_view.dart';
 import 'model_view.dart';
 import 'server_view.dart';
 import 'settings_view.dart';
 import '../core/haptics.dart';
+import '../services/agent_webview_service.dart';
+import '../services/unkernel_shell.dart';
 
 class HomeView extends GetView<HomeController> {
   const HomeView({super.key});
 
-  static const _tabs = [
-    _NavItem(
-        icon: Icons.chat_bubble_outline_rounded,
-        activeIcon: Icons.chat_bubble_rounded,
-        label: 'Chat'),
-    _NavItem(
-        icon: Icons.layers_outlined,
-        activeIcon: Icons.layers_rounded,
-        label: 'Models'),
-    _NavItem(
-        icon: Icons.lan_outlined,
-        activeIcon: Icons.lan_rounded,
-        label: 'Server'),
-    _NavItem(
-        icon: Icons.settings_outlined,
-        activeIcon: Icons.settings,
-        label: 'Settings'),
-  ];
+  /// The Agent tab needs the shell (desktop) or the WebView (Android/iPad/
+  /// macOS); on the web there is neither.
+  bool get _agentAvailable =>
+      UnkernelShell.isSupported ||
+      AgentWebviewService.isSupportedOnThisPlatform;
+
+  /// The tab bar.
+  List<_NavItem> get _tabs => [
+        const _NavItem(
+            icon: Icons.chat_bubble_outline_rounded,
+            activeIcon: Icons.chat_bubble_rounded,
+            label: 'Chat'),
+        const _NavItem(
+            icon: Icons.layers_outlined,
+            activeIcon: Icons.layers_rounded,
+            label: 'Models'),
+        const _NavItem(
+            icon: Icons.lan_outlined,
+            activeIcon: Icons.lan_rounded,
+            label: 'Server'),
+        const _NavItem(
+            icon: Icons.settings_outlined,
+            activeIcon: Icons.settings,
+            label: 'Settings'),
+        const _NavItem(
+            icon: Icons.widgets_outlined,
+            activeIcon: Icons.widgets_rounded,
+            label: 'Apps'),
+        if (_agentAvailable)
+          const _NavItem(
+              icon: Icons.smart_toy_outlined,
+              activeIcon: Icons.smart_toy_rounded,
+              label: 'Agent'),
+      ];
 
   bool get _isWide {
     // Force bottom navbar for all layouts per user request
@@ -50,11 +70,18 @@ class HomeView extends GetView<HomeController> {
           body: Obx(() {
             final content = IndexedStack(
               index: controller.currentTab.value,
-              children: const [
-                ChatView(),
-                ModelView(),
-                ServerView(),
-                SettingsView()
+              children: [
+                const ChatView(),
+                const ModelView(),
+                const ServerView(),
+                const SettingsView(),
+                controller.appsReady.value
+                    ? const AppsView()
+                    : const SizedBox.shrink(),
+                if (_agentAvailable)
+                  controller.agentReady.value
+                      ? const AgentView()
+                      : const SizedBox.shrink(),
               ],
             );
             if (_isWide) {

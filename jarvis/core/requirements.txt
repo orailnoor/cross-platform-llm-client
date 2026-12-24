@@ -1,0 +1,10 @@
+fastapi
+uvicorn[standard]
+httpx
+apscheduler>=3.10,<4
+psutil
+jinja2
+python-multipart
+pydantic
+mcp>=1.13,<2
+pywebpush>=2,<3

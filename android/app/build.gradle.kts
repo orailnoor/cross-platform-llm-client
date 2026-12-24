@@ -1,5 +1,7 @@
 import java.util.Properties
 import java.io.FileInputStream
+import com.android.build.api.dsl.ApplicationExtension
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
     id("com.android.application")
@@ -31,18 +33,21 @@ if (file("google-services.json").exists()) {
     apply(plugin = "com.google.firebase.crashlytics")
 }
 
-android {
+extensions.configure<ApplicationExtension> {
     namespace = "com.orailnoor.privatelm"
-    compileSdk = flutter.compileSdkVersion
+    compileSdk = 38
     ndkVersion = flutter.ndkVersion
 
-    packaging {
-        jniLibs {
-            // llama.cpp armv9 (SVE2/SME) CPU variants abort on some phones
-            // (Pixel 8); the loader never picks them, so don't ship them.
-            excludes += setOf("**/libggml-cpu-android_armv9*.so")
+        packaging {
+            jniLibs {
+                // llama.cpp armv9 (SVE2/SME) CPU variants abort on some phones
+                // (Pixel 8); the loader never picks them, so don't ship them.
+                excludes += setOf("**/libggml-cpu-android_armv9*.so")
+                // Keep native libs uncompressed on disk (legacy behavior);
+                // AGP 9 requires this flag instead of extractNativeLibs.
+                useLegacyPackaging = true
+            }
         }
-    }
 
     compileOptions {
         isCoreLibraryDesugaringEnabled = true
@@ -50,14 +55,10 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    kotlinOptions {
-        jvmTarget = JavaVersion.VERSION_17.toString()
-    }
-
     defaultConfig {
         applicationId = "com.orailnoor.privatelm"
         minSdk = 28
-        targetSdk = flutter.targetSdkVersion
+        targetSdk = 38
         versionCode = flutter.versionCode
         versionName = flutter.versionName
         multiDexEnabled = true
@@ -71,6 +72,12 @@ android {
                 keyPassword = keystoreProperties.getProperty("keyPassword")
                 storeFile = file(keystoreProperties.getProperty("storeFile"))
                 storePassword = keystoreProperties.getProperty("storePassword")
+            }
+        }
+
+        kotlin {
+            compilerOptions {
+                jvmTarget.set(JvmTarget.JVM_17)
             }
         }
     }
@@ -90,6 +97,14 @@ android {
 
 dependencies {
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")
+    // Gemini Nano (AICore) access for the System AI inference mode.
+    implementation("com.google.mlkit:genai-prompt:1.0.0-beta5")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+    // Shizuku: shell privileges via ADB/root for background work and
+    // permission automation. api brings the client, provider registers the
+    // binder ContentProvider declared in the manifest.
+    implementation("dev.rikka.shizuku:api:13.1.5")
+    implementation("dev.rikka.shizuku:provider:13.1.5")
 }
 
 flutter {

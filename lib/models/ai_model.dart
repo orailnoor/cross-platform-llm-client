@@ -2,6 +2,7 @@ class AiModel {
   static const runtimeLlama = 'llama';
   static const runtimeLiteRt = 'litert';
   static const runtimeSd = 'sd';
+  static const runtimeTarkh = 'tarkh';
 
   static bool hasVisionMarker(String value) {
     final lower = value.toLowerCase();
@@ -88,6 +89,7 @@ class AiModel {
   static String runtimeFromFilename(String filename, {String? template}) {
     final lower = filename.toLowerCase();
     if (lower.endsWith('.litertlm')) return runtimeLiteRt;
+    if (lower.endsWith('.tarkh')) return runtimeTarkh;
     if (lower.endsWith('.safetensors') || template == runtimeSd) {
       return runtimeSd;
     }

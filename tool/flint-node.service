@@ -1,0 +1,26 @@
+[Unit]
+Description=PrivateLM Flint decentralized node (self-recovering)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=jonas
+WorkingDirectory=/home/jonas/free_localai
+Environment=LD_LIBRARY_PATH=/home/jonas/flint-runtime/lib
+# replace with your layout; model + bridge paths
+Environment=FLINT_MODEL=/home/jonas/Documents/models/Flint-40B-A2.5B-8GB-REAP50-UD-IQ2_XXS.gguf
+Environment=FLINT_BRIDGE=/home/jonas/flint-runtime/lib/libplm_bridge.so
+Environment=FLINT_HOST=0.0.0.0
+Environment=FLINT_PORT=8081
+Environment=FLINT_N_THREADS=9
+# Environment=FLINT_CLUSTER=192.168.1.109:50052,192.168.1.93:50052
+# Environment=FLINT_REQUIRE_CLUSTER=1
+ExecStart=/usr/bin/dart run flint_server.dart
+Restart=always
+RestartSec=1
+# hard stop is clean; recovery is handled in-process + by restart
+KillSignal=SIGTERM
+
+[Install]
+WantedBy=multi-user.target

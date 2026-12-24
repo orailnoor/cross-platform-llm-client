@@ -11,6 +11,8 @@ import '../core/ui.dart';
 import '../services/hive_service.dart';
 import '../services/app_log_service.dart';
 import '../services/local_image_service.dart';
+import '../services/agent_mesh_service.dart';
+import '../models/agent_mesh_host.dart';
 import '../ffi/sd_ffi_bindings.dart';
 import 'package:sd_flutter_android/sd_flutter_android.dart';
 
@@ -19,7 +21,15 @@ class SettingsController extends GetxController {
 
   // Observable settings
   final themeMode = ThemeMode.system.obs;
-  final inferenceMode = 'local'.obs; // 'local' or 'cloud'
+  // 'local', 'system', 'mesh', 'cloud', 't3code' or 'agentmesh'.
+  final inferenceMode = 'local'.obs;
+
+  // ─── Mesh model target ──────────────────────────
+  final meshModelNodeId = ''.obs;
+  final meshModelNodeName = ''.obs;
+  final meshModelName = ''.obs;
+  final meshModelIsSystem = false.obs;
+  final meshModelIsImage = false.obs;
   final cloudProvider = 'openrouter'.obs;
   final openaiKey = ''.obs;
   final anthropicKey = ''.obs;
@@ -61,6 +71,27 @@ class SettingsController extends GetxController {
   final hapticsEnabled = true.obs;
   final appVersion = ''.obs;
 
+  // ─── Agent Mesh ──────────────────────────────────
+
+  final agentMeshHosts = <AgentMeshHost>[].obs;
+  final agentMeshConnected = false.obs;
+  final agentMeshStatus = 'disconnected'.obs;
+
+  /// Pulls the Agent Mesh state from the service into [agentMeshHosts],
+  /// [agentMeshConnected] and [agentMeshStatus]. Called after service
+  /// mutations and on init.
+  void refreshAgentMesh() {
+    final mesh = Get.find<AgentMeshService>();
+    agentMeshHosts.value = mesh.hosts;
+    agentMeshConnected.value = mesh.isConnected.value;
+    agentMeshStatus.value = mesh.status.value;
+  }
+
+  void _bindAgentMesh() {
+    if (!Get.isRegistered<AgentMeshService>()) return;
+    refreshAgentMesh();
+  }
+
   // Persistent text controllers for settings fields
   final openaiKeyController = TextEditingController();
   final anthropicKeyController = TextEditingController();
@@ -96,6 +127,7 @@ class SettingsController extends GetxController {
   void onInit() {
     super.onInit();
     _loadSettings();
+    _bindAgentMesh();
     unawaited(_loadAppVersion());
   }
 
@@ -143,6 +175,15 @@ class SettingsController extends GetxController {
     inferenceMode.value = _hive.getSetting(AppConstants.keyInferenceMode,
             defaultValue: 'local') ??
         'local';
+    meshModelNodeId.value =
+        _hive.getSetting<String>('mesh_model_node') ?? '';
+    meshModelNodeName.value =
+        _hive.getSetting<String>('mesh_model_node_name') ?? '';
+    meshModelName.value = _hive.getSetting<String>('mesh_model_name') ?? '';
+    meshModelIsSystem.value =
+        _hive.getSetting<bool>('mesh_model_system') ?? false;
+    meshModelIsImage.value =
+        _hive.getSetting<bool>('mesh_model_image') ?? false;
     cloudProvider.value = _hive.getSetting(AppConstants.keyCloudProvider,
             defaultValue: 'openrouter') ??
         'openrouter';
@@ -345,6 +386,61 @@ class SettingsController extends GetxController {
     await _hive.setSetting(AppConstants.keyInferenceMode, mode);
   }
 
+  /// Points chat at a model hosted by another mesh device and switches the
+  /// inference mode to 'mesh'. [isImage] marks a Stable Diffusion model so
+  /// chat routes the prompt to remote image generation instead.
+  Future<void> selectMeshModel({
+    required String nodeId,
+    required String nodeName,
+    required String modelName,
+    required bool isSystem,
+    bool isImage = false,
+  }) async {
+    meshModelNodeId.value = nodeId;
+    meshModelNodeName.value = nodeName;
+    meshModelName.value = modelName;
+    meshModelIsSystem.value = isSystem;
+    meshModelIsImage.value = isImage;
+    await _hive.setSetting('mesh_model_node', nodeId);
+    await _hive.setSetting('mesh_model_node_name', nodeName);
+    await _hive.setSetting('mesh_model_name', modelName);
+    await _hive.setSetting('mesh_model_system', isSystem);
+    await _hive.setSetting('mesh_model_image', isImage);
+    await setInferenceMode('mesh');
+  }
+
+  // ─── Agent Mesh ──────────────────────────────────
+
+  Future<void> addAgentMeshHost({required AgentMeshHost host}) async {
+    await Get.find<AgentMeshService>().addHost(host: host);
+    refreshAgentMesh();
+  }
+
+  Future<void> removeAgentMeshHost(String id) async {
+    await Get.find<AgentMeshService>().removeHost(id);
+    refreshAgentMesh();
+  }
+
+  Future<void> connectAgentMeshHost(String id) async {
+    await Get.find<AgentMeshService>().connect(id);
+    refreshAgentMesh();
+  }
+
+  Future<void> disconnectAgentMesh() async {
+    await Get.find<AgentMeshService>().disconnect();
+    refreshAgentMesh();
+  }
+
+  Future<void> reconnectAgentMesh() async {
+    await Get.find<AgentMeshService>().reconnect();
+    refreshAgentMesh();
+  }
+
+  Future<void> setActiveAgentMesh(String? name) async {
+    await Get.find<AgentMeshService>().setActiveAgent(name);
+    refreshAgentMesh();
+  }
+
   Future<void> setCloudProvider(String provider) async {
     cloudProvider.value = provider;
     await _hive.setSetting(AppConstants.keyCloudProvider, provider);
@@ -496,15 +592,7 @@ class SettingsController extends GetxController {
     customCloudKeyController.text = customCloudKey.value;
     customCloudModelController.text = customCloudModel.value;
 
-    await _hive.setSetting(
-        AppConstants.keyCustomCloudName, customCloudName.value);
-    await _hive.setSetting(
-        AppConstants.keyCustomCloudBaseUrl, customCloudBaseUrl.value);
-    await _hive.setSetting(
-        AppConstants.keyCustomCloudKey, customCloudKey.value);
-    await _hive.setSetting(
-        AppConstants.keyCustomCloudModel, customCloudModel.value);
-    await _saveCustomCloudProfiles();
+    await _persistCustomCloudSelection();
   }
 
   Future<void> clearCustomCloudConfig() async {
@@ -527,13 +615,8 @@ class SettingsController extends GetxController {
     customCloudKeyController.clear();
     customCloudModelController.clear();
 
-    await _hive.setSetting(
-        AppConstants.keyCustomCloudName, customCloudName.value);
-    await _hive.setSetting(AppConstants.keyCustomCloudBaseUrl, '');
-    await _hive.setSetting(AppConstants.keyCustomCloudKey, '');
-    await _hive.setSetting(AppConstants.keyCustomCloudModel, '');
     customCloudProfileIndex.value = -1;
-    await _saveCustomCloudProfiles();
+    await _persistCustomCloudSelection();
   }
 
   void beginNewCustomCloudProfile() {
@@ -560,15 +643,7 @@ class SettingsController extends GetxController {
     customCloudBaseUrlController.text = customCloudBaseUrl.value;
     customCloudKeyController.text = customCloudKey.value;
     customCloudModelController.text = customCloudModel.value;
-    await _hive.setSetting(
-        AppConstants.keyCustomCloudName, customCloudName.value);
-    await _hive.setSetting(
-        AppConstants.keyCustomCloudBaseUrl, customCloudBaseUrl.value);
-    await _hive.setSetting(
-        AppConstants.keyCustomCloudKey, customCloudKey.value);
-    await _hive.setSetting(
-        AppConstants.keyCustomCloudModel, customCloudModel.value);
-    await _hive.setSetting(AppConstants.keyCustomCloudProfileIndex, index);
+    await _persistCustomCloudSelection();
   }
 
   void _loadCustomCloudProfiles() {
@@ -600,16 +675,24 @@ class SettingsController extends GetxController {
     customCloudModel.value = profile['model'] ?? '';
   }
 
-  Future<void> _saveCustomCloudProfiles() async {
-    await _hive.setSetting(
-        AppConstants.keyCustomCloudProfiles, customCloudProfiles.toList());
-    await _hive.setSetting(
-        AppConstants.keyCustomCloudProfileIndex, customCloudProfileIndex.value);
+  Future<void> _persistCustomCloudSelection() async {
+    // Update the complete provider in one transaction. A running chat may
+    // read settings between awaits, so never persist URL and key separately.
+    await _hive.settingsBox.putAll({
+      AppConstants.keyCustomCloudName: customCloudName.value,
+      AppConstants.keyCustomCloudBaseUrl: customCloudBaseUrl.value,
+      AppConstants.keyCustomCloudKey: customCloudKey.value,
+      AppConstants.keyCustomCloudModel: customCloudModel.value,
+      AppConstants.keyCustomCloudProfiles:
+          customCloudProfiles.map((profile) => Map<String, String>.of(profile)).toList(),
+      AppConstants.keyCustomCloudProfileIndex: customCloudProfileIndex.value,
+    });
   }
 
   /// One stop sequence per line. Escapes like `\n` are allowed so a stop
-  /// string can include a newline (e.g. `\nUser:`).
-  Future<void> setStopSequences(String text) async {
+  /// string can include a newline (e.g. `\nUser:`). [quiet] suppresses the
+  /// confirmation toast (used when a mesh peer changed the setting remotely).
+  Future<void> setStopSequences(String text, {bool quiet = false}) async {
     final list = text
         .split('\n')
         .map((l) => l.replaceAll(r'\n', '\n').replaceAll(r'\t', '\t'))
@@ -620,12 +703,14 @@ class SettingsController extends GetxController {
     stopSequencesController.text =
         text.split('\n').where((l) => l.trim().isNotEmpty).take(8).join('\n');
     await _hive.setSetting(AppConstants.keyStopSequences, list);
-    showToast(
-        'Saved',
-        list.isEmpty
-            ? 'Stop sequences cleared.'
-            : '${list.length} stop sequence(s) saved.',
-        tone: ToastTone.success);
+    if (!quiet) {
+      showToast(
+          'Saved',
+          list.isEmpty
+              ? 'Stop sequences cleared.'
+              : '${list.length} stop sequence(s) saved.',
+          tone: ToastTone.success);
+    }
   }
 
   Future<void> setGlobalSystemPrompt(String prompt) async {

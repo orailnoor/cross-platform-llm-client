@@ -6,9 +6,32 @@ class AppConstants {
   static const String chatMessagesBox = 'chat_messages';
   static const String tasksBox = 'tasks';
   static const String settingsBox = 'settings';
+  static const String workspacesBox = 'workspaces';
 
   // Settings Keys
-  static const String keyInferenceMode = 'inference_mode'; // 'local' or 'cloud'
+  static const String keyInferenceMode =
+      'inference_mode'; // 'local', 'cloud', 'system' or 't3code'
+  static const String keyT3ServerUrl = 't3_server_url';
+  static const String keyT3Token = 't3_token';
+
+  /// Tarkh (quanta_core) OpenAI-kompatibler Server, z. B. auf einem anderen
+  /// Gerät im LAN, damit Modelle nicht überall heruntergeladen werden müssen.
+  static const String keyTarkhServerUrl = 'tarkh_server_url';
+  static const String keyTarkhServerKey = 'tarkh_server_api_key';
+  static const String keyTarkhModelId = 'tarkh_model_id';
+  static const String keyT3ThreadId = 't3_thread_id';
+  static const String keyT3Sequence = 't3_sequence';
+
+  /// Launch target on the T3 server: project, provider instance and model.
+  static const String keyT3ProjectId = 't3_project_id';
+  static const String keyT3ProviderInstanceId = 't3_provider_instance_id';
+  static const String keyT3ModelId = 't3_model_id';
+
+  /// Automatically find and connect to the T3 Code server in the LAN.
+  static const String keyT3AutoConnect = 't3_auto_connect';
+  /// New T3 threads require approvals unless explicitly opted into full access.
+  static const String keyT3RuntimeMode = 't3_runtime_mode';
+  static const String keyT3ThreadRuntimeMode = 't3_thread_runtime_mode';
   static const String keyCloudProvider =
       'cloud_provider'; // 'openai', 'anthropic', 'google', 'kimi'
   static const String keyOpenaiKey = 'openai_api_key';
@@ -66,6 +89,18 @@ class AppConstants {
   static const String keyServerAllowNetwork = 'server_allow_network';
   static const String keyClusterEnabled = 'cluster_enabled';
   static const String keyClusterWorkers = 'cluster_workers';
+  static const String keyClusterGpuSelection = 'cluster_gpu_selection';
+  static const String keyClusterScheduleMode = 'cluster_schedule_mode';
+  static const String keyClusterWorkerWeights = 'cluster_worker_weights';
+  static const String keyClusterLocalWeight = 'cluster_local_weight';
+  static const String keyClusterCpuTops = 'cluster_cpu_tops';
+  static const String keyClusterCpuThreads = 'cluster_cpu_threads';
+  // True while the TPS optimizer owns the CPU thread count. A manual slider
+  // change clears it so the optimizer never overrides the user again.
+  static const String keyTpsThreadsAuto = 'tps_threads_auto';
+  static const String keyClusterBenchmark = 'cluster_benchmark';
+  static const String keyClusterAutoConnect = 'cluster_auto_connect';
+  static const String keyClusterAutoEndpoints = 'cluster_auto_endpoints';
   static const String keyImageSteps = 'image_steps';
   static const String keyImageGenForceCpu = 'image_gen_force_cpu';
   static const String keyImageGenBackend = 'image_gen_backend';
@@ -76,10 +111,94 @@ class AppConstants {
   static const String keyBatchModeWarningAccepted =
       'batch_mode_warning_accepted';
 
+  /// Live TPS optimizer: automatically re-tunes threads/context/GPU layers
+  /// when the device state changes (RAM pressure, cluster workers joining).
+  static const String keyTpsAutoOptimize = 'tps_auto_optimize';
+
+  /// Last profile applied by the optimizer (JSON), for the UI + debug.
+  static const String keyTpsLastProfile = 'tps_last_profile';
+
+  /// Qwen4-35B-A3B merged model (Uncensored + Pi LoRAs). Set the Hugging Face
+  /// repo once the GGUF is uploaded; the catalog entry only appears when set.
+  static const String qwen4MergedRepo = '';
+  static const String keyAgentMeshCurrentHost = 'agent_mesh_current_host';
+  static const String keyAgentMeshActiveAgent = 'agent_mesh_active_agent';
+  static const String agentMeshHostsBox = 'agent_mesh_hosts';
+
+  // Agent tool limits: huge shell / WebView output must not swallow the
+  // conversation context.
+  static const int agentMaxToolOutputChars = 8000;
+  static const int agentMaxConsoleEntries = 300;
+  static const int agentMaxConsoleLineChars = 2000;
+  static const int agentMaxPageTextChars = 12000;
+
+  /// Sub-folder of the app documents directory that stores saved HTML apps
+  /// (`<data>/apps/<name>/index.html`).
+  static const String appsDirName = 'apps';
+
   // Default Model Config
   static const double defaultTemperature = 0.7;
   static const int defaultMaxTokens = 1024;
   static const int defaultContextSize = 2048;
+
+  /// LiteRT models in this app are built with a 4096-token KV cache.
+  static const int liteRtMaxContextSize = 4096;
+
+  /// GGUF context stops, from the old slider floor up to a 1M window
+  /// (2^20). Powers of two keep the slider usable across that range.
+  static const List<int> ggufContextSizeSteps = [
+    512,
+    1024,
+    2048,
+    4096,
+    8192,
+    16384,
+    32768,
+    65536,
+    131072,
+    262144,
+    524288,
+    1048576,
+  ];
+
+  static List<int> contextSizeSteps({required bool liteRt}) {
+    if (!liteRt) return ggufContextSizeSteps;
+    return ggufContextSizeSteps
+        .where((step) => step <= liteRtMaxContextSize)
+        .toList(growable: false);
+  }
+
+  /// Reply-length (max token) caps. Same step ladder as the context window,
+  /// so models with a large context (1M) can also produce long replies; LiteRT
+  /// stays capped at its 4096 context.
+  static List<int> maxTokensSteps({required bool liteRt}) =>
+      contextSizeSteps(liteRt: liteRt);
+
+  /// Nearest allowed stop. On a tie, the larger stop wins so a value
+  /// between two stops is not silently shrunk.
+  static int closestContextSize(int value, {required bool liteRt}) {
+    final steps = contextSizeSteps(liteRt: liteRt);
+    var best = steps.first;
+    for (final step in steps) {
+      final diff = (value - step).abs();
+      final bestDiff = (value - best).abs();
+      if (diff < bestDiff || (diff == bestDiff && step > best)) {
+        best = step;
+      }
+    }
+    return best;
+  }
+
+  static String formatContextTokens(int tokens) {
+    if (tokens >= 1048576 && tokens % 1048576 == 0) {
+      return '${tokens ~/ 1048576}M';
+    }
+    if (tokens >= 1024 && tokens % 1024 == 0) {
+      return '${tokens ~/ 1024}K';
+    }
+    return '$tokens';
+  }
+
   static const String defaultLiteRtPerformanceMode = 'auto_fast';
   static const int defaultImageSteps = 1;
   static const bool defaultImageGenForceCpu = true;
@@ -96,6 +215,11 @@ class AppConstants {
   static const String uncensoredSystemPrompt =
       '''You are AI Chat running with an uncensored local model. Be direct, mature, and conversational. Avoid moralizing or unnecessary disclaimers, but keep answers accurate and do not help with real-world harm, abuse, or illegal activity.''';
 
+  /// Appended to the system prompt so the model knows it can render
+  /// interactive artifacts (client-side executed HTML/JS) in the chat.
+  static const String artifactToolPrompt =
+      '''Rendering tool: you can draw graphics and interactive elements in this chat. When a visual helps (chart, diagram, animation, widget), include a fenced code block tagged `html` containing ONE complete, self-contained HTML document with inline CSS and JavaScript. Never use external resources (CDNs, fonts, images or network requests) - everything must be inline. Keep it responsive and small.''';
+
   static bool isUncensoredModelName(String value) {
     final lower = value.toLowerCase();
     return lower.contains('uncensored') ||
@@ -105,7 +229,7 @@ class AppConstants {
   }
 
   // Available Models for Download
-  static const List<Map<String, String>> availableModels = [
+  static const List<Map<String, String>> _availableModels = [
     {
       'name': 'Qwen 3 0.6B (LiteRT-LM)',
       'filename': 'Qwen3-0.6B.litertlm',
@@ -380,6 +504,84 @@ class AppConstants {
       'template': 'sd',
     },
     {
+      'name': 'Qwen-Image 2.1 Turbo Uncensored (Q4)',
+      'filename': 'Qwen-Image-2.1-Turbo-Uncensored-AD-Q4_K.gguf',
+      'url':
+          'https://huggingface.co/AtomicChat/Qwen-Image-2.1-Turbo-Uncensored-GGUF/resolve/main/Qwen-Image-2.1-Turbo-Uncensored-AD-Q4_K.gguf',
+      'size': 'about 7 GB',
+      'description':
+          'Uncensored Qwen image model in GGUF format; requires a desktop-class device',
+      // Diffusion models: sd.cpp loads them, llama.cpp cannot.
+      'template': 'sd',
+      'recommended': 'uncensored,image',
+    },
+    {
+      'name': 'MiniMax H3 Image (Q4_K_M)',
+      'filename': 'MiniMax-H3-Image-Pruned-Q4_K_M.gguf',
+      'url':
+          'https://huggingface.co/Abiray/MiniMax-H3-Image-GGUF/resolve/main/MiniMax-H3-Image-Pruned-Q4_K_M.gguf',
+      'size': 'about 8 GB',
+      'description':
+          'MiniMax H3 image model, quantized for local GGUF inference',
+      'template': 'sd',
+      'recommended': 'image',
+    },
+    {
+      'name': 'Ideogram 4 (Q4)',
+      'filename': 'ideogram4-Q4_0.gguf',
+      'url':
+          'https://huggingface.co/leejet/ideogram-4-GGUF/resolve/main/ideogram4-Q4_0.gguf',
+      // Real file size: the catalogue size gates the load (85% threshold),
+      // a too-large estimate blocks a complete download as "incomplete".
+      'size': 'about 5.6 GB',
+      'description': 'Ideogram 4 local GGUF image model',
+      'template': 'sd',
+      'recommended': 'image',
+    },
+    {
+      'name': 'Ternary Bonsai 2 27B (Q2)',
+      'filename': 'Ternary-Bonsai-2-27B-Q2_0.gguf',
+      'url':
+          'https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf/resolve/main/Ternary-Bonsai-2-27B-Q2_0.gguf',
+      'size': '7.63 GB',
+      'description':
+          'Ternary Bonsai 2 27B; a strong candidate for Phone cluster loading',
+      'template': 'chatml',
+      'recommended': 'general,uncensored',
+    },
+    {
+      'name': 'Qwen3.8 27B Heretic (Q4_K_M)',
+      'filename': 'Qwen3.8-27B-Heretic-Q4_K_M.gguf',
+      'url':
+          'https://huggingface.co/0bserverx/Qwen3.8-27B-Heretic-Abliterated-Uncensored-GGUF/resolve/main/Qwen3.8-27B-Heretic-Q4_K_M.gguf',
+      'size': 'about 16 GB',
+      'description':
+          'Abliterated Qwen3.8 27B GGUF; intended for a desktop or Phone cluster',
+      'template': 'chatml',
+      'recommended': 'uncensored',
+    },
+    {
+      'name': 'Flint Abliterated Mix (12G)',
+      'filename': 'Flint-abliterated-Mix-12G.gguf',
+      'url':
+          'https://huggingface.co/orcarouter/Flint-abliterated-GGUF/resolve/main/Flint-abliterated-Mix-12G.gguf',
+      'size': 'about 12 GB',
+      'description': 'Abliterated Flint mixture for local GGUF inference',
+      'template': 'chatml',
+      'recommended': 'uncensored',
+    },
+    {
+      'name': 'DeepSeek V4.1 Flash (IQ2 XS, sharded)',
+      'filename': 'DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XS-00001-of-00004.gguf',
+      'url':
+          'https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1017-Uncensored-GSQ-RCO-GGUF/resolve/main/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XS-00001-of-00004.gguf',
+      'size': 'multi-file, about 20 GB total',
+      'description':
+          'DeepSeek V4.1 Flash shard 1; all four shards must be imported before loading',
+      'template': 'chatml',
+      'recommended': 'uncensored',
+    },
+    {
       'name': 'AnyLoRA (SD 1.5)',
       'filename': 'AnyLoRA_noVae_fp16-pruned.safetensors',
       'url':
@@ -388,7 +590,84 @@ class AppConstants {
       'description': 'Highly versatile Anime / Stylized image generator',
       'template': 'sd',
     },
+    // ── Tarkh / quanta_core native models (.tarkh) ───────────────────────
+    // Companion files (qwen4_ple.tarkh, *.pack drafters) are picked up
+    // automatically when they sit next to the model.
+    {
+      'name': 'Inkling 2 Mini (Tarkh S)',
+      'filename': 'Inkling-2-Mini-Tarkh-v2-S.tarkh',
+      'url':
+          'https://huggingface.co/RTorney/Inkling-2-Mini-Tarkh-Mobile-v2/resolve/main/Inkling-2-Mini-Tarkh-v2-S.tarkh',
+      'size': '5.8 GB',
+      'description':
+          'Tarkh-native model for the quanta_core engine – runs on Android and iPad',
+      'template': 'chatml',
+      'runtime': 'tarkh',
+    },
+    {
+      'name': 'Qwen4 35B-A3B (Tarkh M)',
+      'filename': 'Qwen4-35B-A3B-Tarkh-v2-M.tarkh',
+      'url':
+          'https://huggingface.co/RTorney/Qwen4-35B-A3B-Tarkh-Mobile-v2/resolve/main/Qwen4-35B-A3B-Tarkh-v2-M.tarkh',
+      'size': '8.0 GB',
+      'description':
+          'Tarkh-native Qwen4 MoE for quanta_core; qwen4_ple.tarkh next to it unlocks full speed',
+      'template': 'chatml',
+      'runtime': 'tarkh',
+    },
+    {
+      'name': 'MiniCPM5 15B-A2.5B (Tarkh S)',
+      'filename': 'MiniCPM5-15B-A2.5B-Tarkh-v2-S.tarkh',
+      'url':
+          'https://huggingface.co/RTorney/MiniCPM5-15B-A2.5B-Tarkh-Mobile-v2/resolve/main/MiniCPM5-15B-A2.5B-Tarkh-v2-S.tarkh',
+      'size': '3.7 GB',
+      'description':
+          'Compact Tarkh-native MoE for 8 GB phones and tablets (quanta_core)',
+      'template': 'chatml',
+      'runtime': 'tarkh',
+    },
+    {
+      'name': 'Nanbeige 4.3 3B (Tarkh)',
+      'filename': 'Nanbeige4.3-3B-Tarkh-v2.tarkh',
+      'url':
+          'https://huggingface.co/RTorney/Nanbeige4.3-3B-Tarkh-Mobile-v2/resolve/main/Nanbeige4.3-3B-Tarkh-v2.tarkh',
+      'size': '1.7 GB',
+      'description':
+          'Smallest Tarkh-native model – fast on phones, tablets and Raspberry Pi',
+      'template': 'chatml',
+      'runtime': 'tarkh',
+    },
   ];
+
+  /// Catalog entries. The Qwen4 merged model only shows up once its
+  /// Hugging Face repo is configured ([qwen4MergedRepo]).
+  static List<Map<String, String>> get availableModels => [
+        ..._availableModels,
+        if (qwen4MergedRepo.isNotEmpty) ...[
+          {
+            'name': 'Qwen4 35B-A3B Merged Uncensored (IQ2_XXS)',
+            'filename': 'Qwen4-35B-A3B-Merged-IQ2_XXS.gguf',
+            'url':
+                'https://huggingface.co/$qwen4MergedRepo/resolve/main/Qwen4-35B-A3B-Merged-IQ2_XXS.gguf',
+            'size': '25.3 GB',
+            'description':
+                'Merged Qwen4 35B-A3B (Uncensored + Pi LoRA), 3B active MoE — desktop or Phone cluster',
+            'template': 'chatml',
+            'recommended': 'uncensored',
+          },
+          {
+            'name': 'Qwen4 35B-A3B Merged Uncensored (Q4_K_M)',
+            'filename': 'Qwen4-35B-A3B-Merged-Q4_K_M.gguf',
+            'url':
+                'https://huggingface.co/$qwen4MergedRepo/resolve/main/Qwen4-35B-A3B-Merged-Q4_K_M.gguf',
+            'size': '36.1 GB',
+            'description':
+                'Merged Qwen4 35B-A3B (Uncensored + Pi LoRA), higher quality Q4_K_M — 60 GB+ RAM node',
+            'template': 'chatml',
+            'recommended': 'uncensored',
+          },
+        ],
+      ];
 
   // Cloud API Endpoints
   static const String openaiEndpoint =

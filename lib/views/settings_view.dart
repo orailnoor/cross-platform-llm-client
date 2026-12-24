@@ -1,10 +1,14 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import '../controllers/settings_controller.dart';
 import '../core/constants.dart';
+import '../core/platform_caps.dart';
 import '../core/ui.dart';
 import '../widgets/home_empty_state.dart' show providerLabel;
 import '../services/inference_service.dart';
+import '../services/system_ai_service.dart';
 import '../services/hive_service.dart';
 import '../services/local_image_service.dart';
 import '../services/update_service.dart';
@@ -12,8 +16,17 @@ import '../services/device_info_service.dart';
 import '../services/device_info_native.dart' as platform_info;
 import '../ffi/sd_ffi_bindings.dart';
 import '../services/cluster_service.dart';
+import '../services/agent_mesh_service.dart';
+import '../services/node_background_service.dart';
+import '../services/shizuku_service.dart';
+import '../models/agent_mesh_host.dart';
+import '../services/t3_agent_service.dart';
+import '../services/runtimes/engines/tarkh_engine.dart';
 import 'cluster_view.dart';
+import 'resources_view.dart';
 import 'log_view.dart';
+import 'debug_dashboard_view.dart';
+import 'tarkh_settings_view.dart';
 import '../core/haptics.dart';
 
 const _tabular = [FontFeature.tabularFigures()];
@@ -61,10 +74,35 @@ class SettingsView extends GetView<SettingsController> {
                 context,
                 icon: Icons.memory_rounded,
                 title: 'Inference mode',
-                value: controller.inferenceMode.value == 'local'
-                    ? 'Local'
-                    : 'Cloud',
+                value: switch (controller.inferenceMode.value) {
+                  'local' => 'Local',
+                  'tarkh' => 'Tarkh',
+                  't3code' => 'T3 Code',
+                  'agentmesh' => 'Agent Mesh',
+                  'mesh' => 'Mesh',
+                  'system' => 'System AI',
+                  _ => 'Cloud',
+                },
                 builder: (ctx) => _buildInferenceGroup(ctx),
+              ),
+              if (PlatformCaps.current != 'web')
+                _navRow(
+                  context,
+                  icon: Icons.hub_rounded,
+                  title: 'Tarkh server',
+                  value: _tarkhServerSettingsSubtitle(),
+                  builder: (ctx) => const TarkhSettingsSection(),
+                  reactive: false,
+                ),
+              _navRow(
+                context,
+                icon: Icons.terminal_rounded,
+                title: 'T3 Code server',
+                value: _t3CodeSubtitle().isEmpty
+                    ? 'Not configured'
+                    : _t3CodeSubtitle(),
+                builder: (ctx) => const _T3SettingsSection(),
+                reactive: false,
               ),
               _navRow(
                 context,
@@ -92,17 +130,20 @@ class SettingsView extends GetView<SettingsController> {
             ]),
             const SectionHeader('Performance'),
             AppGroup(dividerIndent: 60, children: [
-              _navRow(
-                context,
-                icon: Icons.speed_rounded,
-                title: 'GGUF & LiteRT',
-                value: switch (controller.liteRtPerformanceMode.value) {
-                  'gpu_fast' => 'GPU fast',
-                  'cpu_safe' => 'CPU safe',
-                  _ => 'Auto fast',
-                },
-                builder: (ctx) => _buildLiteRtGroup(ctx),
-              ),
+              // LiteRT runs through the Android FFI engine only, so its
+              // performance modes are meaningless on iPad and desktop.
+              if (PlatformCaps.canRunLiteRt(PlatformCaps.current))
+                _navRow(
+                  context,
+                  icon: Icons.speed_rounded,
+                  title: 'GGUF & LiteRT',
+                  value: switch (controller.liteRtPerformanceMode.value) {
+                    'gpu_fast' => 'GPU fast',
+                    'cpu_safe' => 'CPU safe',
+                    _ => 'Auto fast',
+                  },
+                  builder: (ctx) => _buildLiteRtGroup(ctx),
+                ),
               _navRow(
                 context,
                 icon: Icons.image_outlined,
@@ -122,11 +163,23 @@ class SettingsView extends GetView<SettingsController> {
                         ClusterRole.worker => 'Worker',
                         ClusterRole.off => 'Off',
                       },
-                      style: AppTokens.of(context).caption.copyWith(fontSize: 14)),
+                      style:
+                          AppTokens.of(context).caption.copyWith(fontSize: 14)),
                   chevron: true,
                   onTap: () => Get.to(() => const ClusterView()),
                 ),
+              if (Get.isRegistered<ClusterService>())
+                AppRow(
+                  icon: Icons.memory_rounded,
+                  title: 'Ressourcen',
+                  chevron: true,
+                  onTap: () => Get.to(() => const ResourcesView()),
+                ),
             ]),
+            if (ShizukuService.isSupported) ...[
+              const SectionHeader('Background & Shizuku'),
+              _buildBackgroundGroup(context),
+            ],
             const SectionHeader('About'),
             AppGroup(dividerIndent: 60, children: [
               if (showUpdates) _buildUpdatesRow(context),
@@ -143,6 +196,13 @@ class SettingsView extends GetView<SettingsController> {
                 title: 'Logs',
                 chevron: true,
                 onTap: () => Get.to(() => const LogView()),
+              ),
+              AppRow(
+                icon: Icons.dashboard_outlined,
+                title: 'Debug-Dashboard',
+                subtitle: 'Runtime-Manager: Speed, Verkehr, Hosts',
+                chevron: true,
+                onTap: () => Get.to(() => const DebugDashboardView()),
               ),
               AppRow(
                 leading: ClipRRect(
@@ -223,22 +283,117 @@ class SettingsView extends GetView<SettingsController> {
   }
 
   Widget _buildInferenceGroup(BuildContext context) {
-    return AppGroup(dividerIndent: 60, children: [
-      AppRow(
-        icon: Icons.phone_iphone_rounded,
-        title: 'Local (on-device)',
-        subtitle: _localSubtitle(),
-        selected: controller.inferenceMode.value == 'local',
-        onTap: () => controller.setInferenceMode('local'),
-      ),
-      AppRow(
-        icon: Icons.cloud_outlined,
-        title: 'Cloud API',
-        subtitle: providerLabel(controller),
-        selected: controller.inferenceMode.value == 'cloud',
-        onTap: () => controller.setInferenceMode('cloud'),
-      ),
-    ]);
+    return Obx(() => AppGroup(dividerIndent: 60, children: [
+          AppRow(
+            icon: Icons.phone_iphone_rounded,
+            title: 'Local (on-device)',
+            subtitle: _localSubtitle(),
+            selected: controller.inferenceMode.value == 'local',
+            onTap: () => controller.setInferenceMode('local'),
+          ),
+          AppRow(
+            icon: Icons.hub_rounded,
+            title: 'Tarkh',
+            subtitle: _tarkhInferenceSubtitle(),
+            selected: controller.inferenceMode.value == 'tarkh',
+            onTap: () => controller.setInferenceMode('tarkh'),
+          ),
+          AppRow(
+            icon: Icons.cloud_outlined,
+            title: 'Cloud API',
+            subtitle: providerLabel(controller),
+            selected: controller.inferenceMode.value == 'cloud',
+            onTap: () => controller.setInferenceMode('cloud'),
+          ),
+          AppRow(
+            icon: Icons.auto_awesome_rounded,
+            title: 'System AI (built-in)',
+            subtitle: _systemAiSubtitle(),
+            selected: controller.inferenceMode.value == 'system',
+            onTap: () {
+              controller.setInferenceMode('system');
+              // Downloads Gemini Nano when Android reports it as downloadable.
+              Get.find<SystemAiService>().prepare();
+            },
+          ),
+          AppRow(
+            icon: Icons.terminal_rounded,
+            title: 'T3 Code',
+            subtitle: _t3CodeSubtitle(),
+            selected: controller.inferenceMode.value == 't3code',
+            onTap: () => controller.setInferenceMode('t3code'),
+          ),
+          AppRow(
+            icon: Icons.link_rounded,
+            title: 'Agent Mesh',
+            subtitle: _agentMeshSubtitle(),
+            chevron: true,
+            onTap: () => _showAgentMeshSheet(context),
+          ),
+        ]));
+  }
+
+  String _agentMeshSubtitle() {
+    if (!Get.isRegistered<AgentMeshService>()) return 'Not available';
+    final mesh = Get.find<AgentMeshService>();
+    final host = mesh.currentHost;
+    if (mesh.isConnected.value) {
+      return host == null
+          ? 'Connected'
+          : 'Connected · ${host.host}:${host.port}';
+    }
+    return mesh.status.value == 'connecting'
+        ? 'Connecting…'
+        : 'No host connected';
+  }
+
+  String _tarkhServerSettingsSubtitle() {
+    TarkhEngine.settingsRevision.value;
+    final hive = Get.find<HiveService>();
+    final url =
+        (hive.getSetting<String>(AppConstants.keyTarkhServerUrl) ?? '').trim();
+    final selectedModel =
+        (hive.getSetting<String>(AppConstants.keyTarkhModelId) ?? '').trim();
+    return selectedModel.isNotEmpty
+        ? selectedModel
+        : url.isNotEmpty
+            ? url
+            : 'Not configured';
+  }
+
+  String _tarkhInferenceSubtitle() {
+    TarkhEngine.settingsRevision.value;
+    final loaded = TarkhEngine.loadedModelName.value;
+    if (loaded.isNotEmpty) return 'Loaded · $loaded';
+    final hive = Get.find<HiveService>();
+    final url =
+        (hive.getSetting<String>(AppConstants.keyTarkhServerUrl) ?? '').trim();
+    return url.isEmpty ? 'No server configured' : url;
+  }
+
+  String _systemAiSubtitle() {
+    if (!Get.isRegistered<SystemAiService>()) return 'Not available';
+    final service = Get.find<SystemAiService>();
+    if (service.isGenerating.value) return 'Generating…';
+    final availability = service.availability.value;
+    if (availability == null) return 'Checking availability…';
+    final progress = service.downloadProgress.value;
+    if (availability.downloadable && progress > 0) {
+      return 'Downloading ${service.platformEngineName} · '
+          '${(progress * 100).round()}%';
+    }
+    if (availability.downloadable && service.downloadBytes.value > 0) {
+      final mb = service.downloadBytes.value / (1024 * 1024);
+      return 'Downloading ${service.platformEngineName} · '
+          '${mb.toStringAsFixed(0)} MB';
+    }
+    return availability.label;
+  }
+
+  void _showAgentMeshSheet(BuildContext context) {
+    Haptics.selectionClick();
+    showAppSheet(context,
+        title: 'Agent Mesh', builder: (ctx) => _AgentMeshSheet());
   }
 
   Widget _buildSystemPromptGroup(BuildContext context) {
@@ -482,6 +637,18 @@ class SettingsView extends GetView<SettingsController> {
     return 'No model loaded';
   }
 
+  String _t3CodeSubtitle() {
+    // Register a dependency so the row refreshes after the T3 settings page
+    // saves something.
+    Get.find<T3AgentService>().settingsRevision.value;
+    final hive = Get.find<HiveService>();
+    final agent = Get.find<T3AgentService>();
+    final url =
+        (hive.getSetting<String>(AppConstants.keyT3ServerUrl) ?? '').trim();
+    if (url.isEmpty) return '';
+    return agent.isConnected.value ? 'Connected · $url' : url;
+  }
+
   Widget _buildFontSizeRow(BuildContext context) {
     final t = AppTokens.of(context);
     const min = 0.8;
@@ -646,7 +813,46 @@ class SettingsView extends GetView<SettingsController> {
     ]);
   }
 
+  double _safeStepIndex(List<int> steps, int safe) {
+    var index = 0;
+    for (var i = 0; i < steps.length; i++) {
+      if (steps[i] <= safe) index = i;
+    }
+    return index.toDouble();
+  }
+
+  double _contextSafeIndex(List<int> steps) =>
+      _safeStepIndex(steps, Get.find<DeviceInfoService>().maxSafeContextSize);
+
   Widget _buildModelParametersGroup(BuildContext context) {
+    final inference = Get.find<InferenceService>();
+    final savedRuntime = Get.find<HiveService>()
+            .getSetting<String>(AppConstants.keyLocalModelRuntime) ??
+        '';
+    // A saved LiteRT runtime only counts on Android, where it can run: on
+    // iPad it would wrongly cap context/tokens at the LiteRT limits.
+    final isLiteRtActive = (inference.isModelLoaded.value &&
+            inference.loadedModelRuntime.value == 'litert') ||
+        (!inference.isModelLoaded.value &&
+            PlatformCaps.canRunLiteRt(PlatformCaps.current) &&
+            savedRuntime.toLowerCase() == 'litert');
+    final tokenSteps = AppConstants.maxTokensSteps(liteRt: isLiteRtActive);
+    final tokenSnapped = AppConstants.closestContextSize(
+      controller.maxTokens.value,
+      liteRt: isLiteRtActive,
+    );
+    final tokenIndex = tokenSteps.indexOf(tokenSnapped).toDouble();
+    final tokenSafeIndex = _safeStepIndex(
+      tokenSteps,
+      Get.find<DeviceInfoService>().maxSafeTokens,
+    );
+
+    if (tokenSnapped != controller.maxTokens.value) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        controller.setMaxTokens(tokenSnapped);
+      });
+    }
+
     return AppGroup(children: [
       _modelParameterSlider(
         context,
@@ -662,48 +868,77 @@ class SettingsView extends GetView<SettingsController> {
       _modelParameterSlider(
         context,
         label: 'Max tokens',
-        value: controller.maxTokens.value.toDouble(),
-        min: 64,
-        max: 4096,
-        divisions: 63,
-        safeMax: Get.find<DeviceInfoService>().maxSafeTokens.toDouble(),
-        onChanged: (v) => controller.setMaxTokens(v.toInt()),
-        displayValue: controller.maxTokens.value.toString(),
-        warning: 'Your phone may crash with this value!',
+        value: tokenIndex,
+        min: 0,
+        max: (tokenSteps.length - 1).toDouble(),
+        divisions: tokenSteps.length - 1,
+        safeMax: tokenSafeIndex,
+        onChanged: (v) => controller.setMaxTokens(
+            tokenSteps[v.round().clamp(0, tokenSteps.length - 1)]),
+        displayValue: AppConstants.formatContextTokens(tokenSnapped),
+        recommendedLabel: AppConstants.formatContextTokens(
+            tokenSteps[tokenSafeIndex.round()]),
+        warning: isLiteRtActive
+            ? 'Context capped at 4096 to prevent driver memory crash for LiteRT models.'
+            : 'Context this large will eat all your RAM!',
+        below: [
+          Align(
+            alignment: Alignment.centerRight,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+              child: PillButton(
+                label: 'Reset to default',
+                onPressed: () =>
+                    controller.setMaxTokens(AppConstants.defaultMaxTokens),
+              ),
+            ),
+          ),
+        ],
       ),
       (() {
-        final inference = Get.find<InferenceService>();
-        final savedRuntime = Get.find<HiveService>()
-                .getSetting<String>(AppConstants.keyLocalModelRuntime) ??
-            '';
-        final isLiteRtActive = (inference.isModelLoaded.value &&
-                inference.loadedModelRuntime.value == 'litert') ||
-            (!inference.isModelLoaded.value &&
-                savedRuntime.toLowerCase() == 'litert');
-        final maxContext = isLiteRtActive ? 4096.0 : 8192.0;
-        final divisions = isLiteRtActive ? 7 : 15;
-        final currentValue =
-            controller.contextSize.value.toDouble().clamp(512.0, maxContext);
+        final steps = AppConstants.contextSizeSteps(liteRt: isLiteRtActive);
+        final snapped = AppConstants.closestContextSize(
+          controller.contextSize.value,
+          liteRt: isLiteRtActive,
+        );
+        final index = steps.indexOf(snapped).toDouble();
+        final safeIndex = _contextSafeIndex(steps);
 
-        if (currentValue != controller.contextSize.value.toDouble()) {
+        if (snapped != controller.contextSize.value) {
           WidgetsBinding.instance.addPostFrameCallback((_) {
-            controller.setContextSize(currentValue.toInt());
+            controller.setContextSize(snapped);
           });
         }
 
         return _modelParameterSlider(
           context,
           label: 'Context size',
-          value: currentValue,
-          min: 512,
-          max: maxContext,
-          divisions: divisions,
-          safeMax: Get.find<DeviceInfoService>().maxSafeContextSize.toDouble(),
-          onChanged: (v) => controller.setContextSize(v.toInt()),
-          displayValue: currentValue.toInt().toString(),
+          value: index,
+          min: 0,
+          max: (steps.length - 1).toDouble(),
+          divisions: steps.length - 1,
+          safeMax: safeIndex,
+          recommendedLabel:
+              AppConstants.formatContextTokens(steps[safeIndex.round()]),
+          onChanged: (v) => controller
+              .setContextSize(steps[v.round().clamp(0, steps.length - 1)]),
+          displayValue: AppConstants.formatContextTokens(snapped),
           warning: isLiteRtActive
               ? 'Context capped at 4096 to prevent driver memory crash for LiteRT models.'
               : 'Context this large will eat all your RAM!',
+          below: [
+            Align(
+              alignment: Alignment.centerRight,
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+                child: PillButton(
+                  label: 'Reset to default',
+                  onPressed: () => controller
+                      .setContextSize(AppConstants.defaultContextSize),
+                ),
+              ),
+            ),
+          ],
         );
       })(),
     ]);
@@ -720,6 +955,8 @@ class SettingsView extends GetView<SettingsController> {
     required ValueChanged<double> onChanged,
     required String warning,
     String? displayValue,
+    String? recommendedLabel,
+    List<Widget>? below,
   }) {
     final t = AppTokens.of(context);
     final isOver = value > safeMax;
@@ -738,7 +975,7 @@ class SettingsView extends GetView<SettingsController> {
       divisions: divisions,
       color: warnColor,
       caption: safeMax < max
-          ? 'Recommended max: ${safeMax.toInt() > 0 ? safeMax.toInt().toString() : safeMax.toStringAsFixed(1)}'
+          ? 'Recommended max: ${recommendedLabel ?? (safeMax.toInt() > 0 ? safeMax.toInt().toString() : safeMax.toStringAsFixed(1))}'
           : null,
       onChanged: (v) {
         if (v > safeMax && value <= safeMax) {
@@ -749,11 +986,12 @@ class SettingsView extends GetView<SettingsController> {
         }
         onChanged(v);
       },
-      below: [
-        if (isOver)
-          AppNotice(warning,
-              icon: Icons.warning_amber_rounded, color: warnColor),
-      ],
+      below: below ??
+          [
+            if (isOver)
+              AppNotice(warning,
+                  icon: Icons.warning_amber_rounded, color: warnColor),
+          ],
     );
   }
 
@@ -872,6 +1110,776 @@ class SettingsView extends GetView<SettingsController> {
       ),
     ]);
   }
+
+  // ── Background & Shizuku ───────────────────────────────────────────────
+
+  Widget _buildBackgroundGroup(BuildContext context) {
+    final t = AppTokens.of(context);
+    final shizuku = Get.find<ShizukuService>();
+    final node = Get.find<NodeBackgroundService>();
+    final installed = shizuku.isInstalled.value;
+    final running = shizuku.isRunning.value;
+    final permitted = shizuku.hasPermission.value;
+    final status = running
+        ? (permitted ? 'Ready' : 'No permission')
+        : (installed ? 'Not running' : 'Not installed');
+    final statusColor =
+        permitted ? t.green : (installed || running ? t.orange : null);
+
+    return AppGroup(dividerIndent: 60, children: [
+      AppRow(
+        icon: Icons.extension_rounded,
+        title: 'Shizuku',
+        subtitle: 'Shell access for background work and permission automation',
+        trailing: AppTag(status, color: statusColor),
+        chevron: running && !permitted,
+        onTap: _requestShizukuPermission,
+      ),
+      AppRow(
+        icon: Icons.notifications_active_outlined,
+        title: 'Run node in background',
+        subtitle:
+            'Keeps the mesh node and API server alive while in background',
+        trailing: Switch(
+          value: node.enabled.value,
+          onChanged: _toggleNodeBackground,
+        ),
+        onTap: () => _toggleNodeBackground(!node.enabled.value),
+      ),
+      AppRow(
+        icon: Icons.verified_user_outlined,
+        title: 'Auto-grant permissions',
+        subtitle: 'Notifications, local network, microphone, storage, battery',
+        trailing: PillButton(
+          label: 'Apply',
+          onPressed: permitted ? _applyPrivilegedSetup : null,
+        ),
+        onTap: permitted ? _applyPrivilegedSetup : null,
+      ),
+      AppRow(
+        icon: Icons.restart_alt_rounded,
+        title: 'Watchdog',
+        subtitle: 'Restarts the app and node after Android kills it',
+        trailing: Switch(
+          value: shizuku.watchdogEnabled.value,
+          onChanged: permitted ? _toggleWatchdog : null,
+        ),
+        onTap: permitted
+            ? () => _toggleWatchdog(!shizuku.watchdogEnabled.value)
+            : null,
+      ),
+      if (!permitted)
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
+          child: Text(
+              running
+                  ? 'Grant Shizuku permission to automate permissions and enable the watchdog.'
+                  : 'Install and start Shizuku (wireless debugging or root) to use these features.',
+              style: t.small),
+        ),
+    ]);
+  }
+
+  Future<void> _requestShizukuPermission() async {
+    final shizuku = Get.find<ShizukuService>();
+    await shizuku.refresh();
+    if (!shizuku.isRunning.value) {
+      if (!shizuku.isInstalled.value) {
+        showToast('Shizuku', 'Install Shizuku first (shizuku.rikka.app).',
+            tone: ToastTone.warning);
+      } else {
+        showToast(
+            'Shizuku', 'Start Shizuku first (wireless debugging or root).',
+            tone: ToastTone.warning);
+      }
+      return;
+    }
+    final status = await shizuku.requestPermission();
+    switch (status) {
+      case ShizukuPermissionStatus.granted:
+        showToast('Shizuku', 'Permission granted.', tone: ToastTone.success);
+      case ShizukuPermissionStatus.rationale:
+        showToast('Shizuku', 'Allow Shizuku access in the dialog to continue.',
+            tone: ToastTone.warning);
+      case ShizukuPermissionStatus.denied:
+        showToast('Shizuku', 'Permission denied.', tone: ToastTone.error);
+      case ShizukuPermissionStatus.unavailable:
+        showToast('Shizuku', 'Shizuku is not available.',
+            tone: ToastTone.warning);
+    }
+  }
+
+  Future<void> _toggleNodeBackground(bool value) async {
+    final node = Get.find<NodeBackgroundService>();
+    if (value) {
+      final started = await node.start();
+      showToast(
+          'Background node',
+          started
+              ? 'The node keeps running while the app is in background.'
+              : 'Could not start the background service.',
+          tone: started ? ToastTone.success : ToastTone.error);
+    } else {
+      await node.stop();
+      showToast('Background node', 'Background node stopped.');
+    }
+  }
+
+  Future<void> _applyPrivilegedSetup() async {
+    final shizuku = Get.find<ShizukuService>();
+    final report = await shizuku.applyPrivilegedSetup();
+    if (!report.shizukuReady) {
+      showToast('Shizuku', report.message ?? 'Shizuku is not ready.',
+          tone: ToastTone.warning);
+      return;
+    }
+    showToast(
+        'Permissions',
+        '${report.succeeded} of ${report.steps.length} applied. '
+            'The rest is already granted or not supported.',
+        tone: ToastTone.success);
+  }
+
+  Future<void> _toggleWatchdog(bool value) async {
+    final shizuku = Get.find<ShizukuService>();
+    if (!value) {
+      await shizuku.stopWatchdog();
+      showToast('Watchdog', 'Watchdog stopped.');
+      return;
+    }
+    final started = await shizuku.startWatchdog();
+    showToast(
+        'Watchdog',
+        started
+            ? 'The app restarts itself if Android kills it.'
+            : 'Could not start the watchdog. Is Shizuku permitted?',
+        tone: started ? ToastTone.success : ToastTone.error);
+  }
+}
+
+// ── T3 Code settings ───────────────────────────────────────────────────────
+
+/// Server connection and launch target for T3 Code. Reads and writes the Hive
+/// settings directly (the T3 service reads them), so it does not depend on
+/// SettingsController.
+class _T3SettingsSection extends StatefulWidget {
+  const _T3SettingsSection();
+
+  @override
+  State<_T3SettingsSection> createState() => _T3SettingsSectionState();
+}
+
+class _T3SettingsSectionState extends State<_T3SettingsSection> {
+  late final HiveService _hive;
+  late final T3AgentService _agent;
+  late final TextEditingController _url;
+  late final TextEditingController _token;
+  late final TextEditingController _project;
+  late final TextEditingController _provider;
+  late final TextEditingController _model;
+  bool _showToken = false;
+  bool _busy = false;
+  late String _runtimeMode;
+  String _draftEndpoint = '';
+  T3ServerConfig? _config;
+  String? _configError;
+
+  @override
+  void initState() {
+    super.initState();
+    _hive = Get.find<HiveService>();
+    _agent = Get.find<T3AgentService>();
+    _url = TextEditingController(
+      text: _hive.getSetting<String>(AppConstants.keyT3ServerUrl) ?? '',
+    );
+    _token = TextEditingController(
+      text: _hive.getSetting<String>(AppConstants.keyT3Token) ?? '',
+    );
+    _project = TextEditingController(
+      text: _hive.getSetting<String>(AppConstants.keyT3ProjectId) ?? '',
+    );
+    _provider = TextEditingController(
+      text:
+          _hive.getSetting<String>(AppConstants.keyT3ProviderInstanceId) ?? '',
+    );
+    _model = TextEditingController(
+      text: _hive.getSetting<String>(AppConstants.keyT3ModelId) ?? '',
+    );
+    _runtimeMode = _agent.runtimeMode;
+    _draftEndpoint = _endpointIdentity(_url.text);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) unawaited(_autoStart());
+    });
+  }
+
+  @override
+  void dispose() {
+    _url.dispose();
+    _token.dispose();
+    _project.dispose();
+    _provider.dispose();
+    _model.dispose();
+    super.dispose();
+  }
+
+  static String _endpointIdentity(String value) {
+    try {
+      return T3AgentService.normalizeServerUrl(value);
+    } on FormatException {
+      return value.trim();
+    }
+  }
+
+  void _onEndpointChanged(String value) {
+    final endpoint = _endpointIdentity(value);
+    if (endpoint == _draftEndpoint) return;
+    setState(() {
+      _draftEndpoint = endpoint;
+      // Do not silently carry credentials or launch IDs to another server.
+      _token.clear();
+      _project.clear();
+      _provider.clear();
+      _model.clear();
+      _config = null;
+      _configError = null;
+      _runtimeMode = 'approval-required';
+    });
+  }
+
+  void _useDiscoveredServer(String url) {
+    _url.text = url;
+    _onEndpointChanged(url);
+  }
+
+  Future<void> _persist() async {
+    final url = T3AgentService.normalizeServerUrl(_url.text);
+    if (_runtimeMode == 'full-access' &&
+        (_project.text.trim().isEmpty ||
+            _provider.text.trim().isEmpty ||
+            _model.text.trim().isEmpty)) {
+      throw const FormatException(
+        'Choose a project, provider and model before enabling full access.',
+      );
+    }
+    if (_runtimeMode == 'full-access' &&
+        (_agent.runtimeMode != 'full-access' ||
+            url != _endpointIdentity(_agent.serverUrl) ||
+            _token.text.trim() != _agent.token ||
+            _project.text.trim() != _agent.projectId ||
+            _provider.text.trim() != _agent.providerInstanceId ||
+            _model.text.trim() != _agent.modelId)) {
+      final allow = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Allow full access?'),
+          content: Text(
+            'T3 Code will run without the normal sandbox and approval checks '
+            'on project "${_project.text.trim()}" at $url. '
+            'Use this only for a trusted server and project.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('Allow full access'),
+            ),
+          ],
+        ),
+      );
+      if (allow != true) throw StateError('Full access was not approved.');
+    }
+    await _agent.saveConnectionSettings(
+      url: url,
+      accessToken: _token.text,
+      project: _project.text,
+      provider: _provider.text,
+      model: _model.text,
+      mode: _runtimeMode,
+    );
+    _url.text = url;
+    _draftEndpoint = url;
+  }
+
+  Future<void> _runOperation(Future<void> Function() run) async {
+    if (_busy || !mounted) return;
+    FocusScope.of(context).unfocus();
+    setState(() {
+      _busy = true;
+      _configError = null;
+    });
+    try {
+      await run();
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _configError = '$e';
+        _config = null;
+      });
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _refreshConfig({bool save = false}) => _runOperation(() async {
+        if (save) await _persist();
+        if (_url.text.trim().isEmpty || _token.text.trim().isEmpty) {
+          if (save) throw StateError('Enter the server URL and access token.');
+          return;
+        }
+        final config = await _agent.fetchServerConfig();
+        if (!mounted) return;
+        setState(() {
+          _config = config;
+          _applyDefaults(config);
+        });
+      });
+
+  /// Auto-discovery only updates the list of possible addresses. It never
+  /// changes settings or sends an existing token to a discovered device.
+  Future<void> _autoStart() async {
+    if (!_agent.autoConnectEnabled) return;
+    if (_url.text.trim().isEmpty) {
+      await _searchNetwork(silent: true);
+      return;
+    }
+    if (_token.text.trim().isNotEmpty) {
+      unawaited(_agent.maybeAutoConnect());
+      await _refreshConfig();
+    }
+  }
+
+  Future<void> _searchNetwork({bool silent = false}) async {
+    if (_agent.discoveryState.value == 'searching' || _busy) return;
+    await _runOperation(() async {
+      final found = await _agent.discoverServers();
+      if (!mounted || silent) return;
+      if (found.isEmpty) {
+        showToast(
+          'T3 Code',
+          'No possible T3 server found on this network.',
+          tone: ToastTone.warning,
+        );
+      } else {
+        showToast(
+          'T3 Code',
+          'Choose a server below before sending a token.',
+          tone: ToastTone.success,
+        );
+      }
+    });
+  }
+
+  Future<void> _test() => _runOperation(() async {
+        if (_url.text.trim().isEmpty || _token.text.trim().isEmpty) {
+          throw StateError('Enter the server URL and access token.');
+        }
+        await _persist();
+        final config = await _agent.testConnection();
+        if (!mounted) return;
+        setState(() {
+          _config = config;
+          _applyDefaults(config);
+        });
+        await _persist();
+        if (!_agent.isConnected.value) await _agent.connect();
+        if (!mounted) return;
+        showToast(
+          'T3 Code',
+          'Connected · ${config.projects.length} projects, '
+              '${config.models.length} models',
+          tone: ToastTone.success,
+        );
+      });
+
+  Future<void> _save() => _runOperation(() async {
+        await _persist();
+        if (!mounted) return;
+        unawaited(_agent.maybeAutoConnect());
+        showToast('Saved', 'T3 Code settings saved', tone: ToastTone.success);
+      });
+
+  void _applyDefaults(T3ServerConfig config) {
+    if (_project.text.trim().isEmpty && config.projects.isNotEmpty) {
+      _project.text = config.projects.first.id;
+    }
+    if (_provider.text.trim().isEmpty && config.providers.isNotEmpty) {
+      _provider.text = config.providers.first.id;
+    }
+    final models = config.modelsForProvider(_provider.text.trim());
+    if (_model.text.trim().isEmpty && models.isNotEmpty) {
+      _model.text = models.first.selectionId;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final t = AppTokens.of(context);
+    final config = _config;
+    final projects = config?.projects ?? const <T3ProjectOption>[];
+    final providers = config?.providers ?? const <T3ProviderOption>[];
+    final providerModels = config?.modelsForProvider(_provider.text.trim()) ??
+        const <T3ModelOption>[];
+    // A provider instance id does not always equal the model's provider id;
+    // fall back to every model so the picker still works.
+    final models = providerModels.isNotEmpty
+        ? providerModels
+        : (config?.models ?? const <T3ModelOption>[]);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Obx(() {
+          final draftChanged =
+              _endpointIdentity(_url.text) != _endpointIdentity(_agent.serverUrl) ||
+                  _token.text.trim() != _agent.token;
+          final connected = !draftChanged && _agent.isConnected.value;
+          final resuming = !draftChanged && _agent.status.value == 'resuming';
+          final label = draftChanged
+              ? 'Unsaved connection changes'
+              : connected
+              ? 'Connected'
+              : resuming
+                  ? 'Connecting…'
+                  : 'Disconnected';
+          final color = connected
+              ? t.green
+              : resuming
+                  ? t.orange
+                  : t.muted;
+          final error = draftChanged ? '' : _agent.lastError.value;
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 14, 16, 6),
+                child: Row(
+                  children: [
+                    Container(
+                      width: 9,
+                      height: 9,
+                      decoration: BoxDecoration(
+                        color: color,
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(child: Text(label, style: t.bodyStrong)),
+                    PillButton(
+                      label: _busy ? 'Testing…' : 'Save & test',
+                      primary: true,
+                      onPressed: _busy ? null : _test,
+                    ),
+                  ],
+                ),
+              ),
+              if (error.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+                  child: AppNotice(
+                    error,
+                    icon: Icons.error_outline_rounded,
+                    color: t.red,
+                  ),
+                ),
+            ],
+          );
+        }),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 10, 16, 16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text('Auto-connect', style: t.bodyStrong),
+                        const SizedBox(height: 2),
+                        Text(
+                          'Reconnect to the saved server. LAN results require your selection.',
+                          style: t.small,
+                        ),
+                      ],
+                    ),
+                  ),
+                  Switch(
+                    value: _agent.autoConnectEnabled,
+                    onChanged: _busy
+                        ? null
+                        : (value) async {
+                            await _agent.setAutoConnect(value);
+                            if (value) unawaited(_agent.maybeAutoConnect());
+                            if (mounted) setState(() {});
+                          },
+                  ),
+                ],
+              ),
+              const SizedBox(height: 14),
+              AppField(
+                label: 'Server URL',
+                helper: 'The T3 Code server, e.g. http://192.168.1.149:3773',
+                child: TextField(
+                  controller: _url,
+                  enabled: !_busy,
+                  onChanged: _onEndpointChanged,
+                  keyboardType: TextInputType.url,
+                  autocorrect: false,
+                  decoration: appInputDecoration(
+                    context,
+                    hint: 'http://host:3773',
+                  ),
+                ),
+              ),
+              const SizedBox(height: 8),
+              if (_url.text.trim().isNotEmpty &&
+                  !_url.text.trim().toLowerCase().startsWith('https://'))
+                AppNotice(
+                  'HTTP is not encrypted. Use a trusted local network or HTTPS/VPN for remote access.',
+                  icon: Icons.warning_amber_rounded,
+                  color: t.orange,
+                ),
+              const SizedBox(height: 10),
+              Obx(() {
+                final state = _agent.discoveryState.value;
+                final found = _agent.discoveredServers;
+                final searching = state == 'searching';
+                final text = searching
+                    ? 'Searching this network for possible T3 servers…'
+                    : state == 'found' && found.isNotEmpty
+                        ? 'Possible servers (not authenticated yet):'
+                        : state == 'none'
+                            ? 'No possible T3 Code server found on this network.'
+                            : 'Scans Wi-Fi, LAN and Tailscale on port '
+                                '${T3AgentService.defaultPort}.';
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Text(text, style: t.small),
+                    const SizedBox(height: 8),
+                    Align(
+                      alignment: Alignment.centerRight,
+                      child: PillButton(
+                        label: searching ? 'Searching…' : 'Search the network',
+                        icon: Icons.wifi_find_rounded,
+                        onPressed:
+                            searching || _busy ? null : () => _searchNetwork(),
+                      ),
+                    ),
+                    for (final url in found)
+                      ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        title: Text(url),
+                        trailing: TextButton(
+                          onPressed:
+                              _busy ? null : () => _useDiscoveredServer(url),
+                          child: const Text('Use address'),
+                        ),
+                      ),
+                  ],
+                );
+              }),
+              const SizedBox(height: 14),
+              AppField(
+                label: 'Access token',
+                helper: 'Bearer token from the T3 Code server.',
+                child: TextField(
+                  controller: _token,
+                  enabled: !_busy,
+                  onChanged: (_) => setState(() {
+                    _config = null;
+                    _configError = null;
+                  }),
+                  obscureText: !_showToken,
+                  autocorrect: false,
+                  enableSuggestions: false,
+                  decoration: appInputDecoration(
+                    context,
+                    hint: 'Token',
+                    suffix: IconButton(
+                      tooltip: _showToken ? 'Hide token' : 'Show token',
+                      onPressed: () => setState(() => _showToken = !_showToken),
+                      icon: Icon(
+                        _showToken
+                            ? Icons.visibility_off_rounded
+                            : Icons.visibility_rounded,
+                        size: 18,
+                        color: t.accent,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 14),
+              _picker(
+                context,
+                label: 'Project',
+                controller: _project,
+                hint: 'Project id',
+                options: [
+                  for (final project in projects)
+                    (id: project.id, label: project.title),
+                ],
+              ),
+              const SizedBox(height: 14),
+              _picker(
+                context,
+                label: 'Provider instance',
+                controller: _provider,
+                hint: 'Instance id',
+                options: [
+                  for (final provider in providers)
+                    (id: provider.id, label: provider.name),
+                ],
+              ),
+              const SizedBox(height: 14),
+              _picker(
+                context,
+                label: 'Model',
+                controller: _model,
+                hint: 'Model id',
+                options: [
+                  for (final model in models)
+                    (id: model.selectionId, label: model.name),
+                ],
+              ),
+              const SizedBox(height: 14),
+              AppField(
+                label: 'Execution permissions',
+                helper: _runtimeMode == 'full-access'
+                    ? 'Risk: command and file access are not sandboxed.'
+                    : 'Supervised mode. Approve requested actions in the T3 Code interface.',
+                child: DropdownButtonFormField<String>(
+                  initialValue: _runtimeMode,
+                  isExpanded: true,
+                  decoration: appInputDecoration(context),
+                  items: const [
+                    DropdownMenuItem(
+                      value: 'approval-required',
+                      child: Text('Supervised (recommended)'),
+                    ),
+                    DropdownMenuItem(
+                      value: 'full-access',
+                      child: Text('Full access'),
+                    ),
+                  ],
+                  onChanged: _busy
+                      ? null
+                      : (value) {
+                          if (value != null) {
+                            setState(() => _runtimeMode = value);
+                          }
+                        },
+                ),
+              ),
+              const SizedBox(height: 16),
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      config == null
+                          ? 'Set URL and token, then fetch the server list.'
+                          : '${config.projects.length} projects · '
+                              '${config.providers.length} providers · '
+                              '${config.models.length} models',
+                      style: t.small,
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  PillButton(
+                    label: 'Save & refresh',
+                    onPressed: _busy ? null : () => _refreshConfig(save: true),
+                  ),
+                ],
+              ),
+              if (_configError != null) ...[
+                const SizedBox(height: 10),
+                AppNotice(
+                  _configError!,
+                  icon: Icons.cloud_off_rounded,
+                  color: t.orange,
+                ),
+              ],
+              const SizedBox(height: 12),
+              PillButton(
+                label: 'Save',
+                primary: true,
+                onPressed: _busy ? null : _save,
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _picker(
+    BuildContext context, {
+    required String label,
+    required TextEditingController controller,
+    required String hint,
+    required List<({String id, String label})> options,
+  }) {
+    final t = AppTokens.of(context);
+    final current = controller.text.trim();
+    // A provider can report duplicate IDs; Flutter requires unique values.
+    final unique = {for (final option in options) option.id: option};
+    final hasCurrent = unique.containsKey(current);
+    return AppField(
+      label: label,
+      helper: options.isEmpty
+          ? 'Free text: paste the id from the T3 server.'
+          : null,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          TextField(
+            controller: controller,
+            enabled: !_busy,
+            autocorrect: false,
+            decoration: appInputDecoration(context, hint: hint),
+            onChanged: (_) => setState(() {}),
+          ),
+          if (options.isNotEmpty) ...[
+            const SizedBox(height: 8),
+            DropdownButtonFormField<String>(
+              key: ValueKey('$label:${options.length}:$current'),
+              initialValue: hasCurrent ? current : null,
+              isExpanded: true,
+              borderRadius: BorderRadius.circular(12),
+              dropdownColor: t.isDark ? const Color(0xFF2C2C2E) : Colors.white,
+              icon: Icon(Icons.expand_more_rounded, color: t.muted, size: 20),
+              style: t.body,
+              decoration: appInputDecoration(context, hint: 'From server'),
+              items: [
+                for (final option in unique.values)
+                  DropdownMenuItem(
+                    value: option.id,
+                    child: Text(
+                      '${option.label} · ${option.id}',
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+              ],
+              onChanged: _busy
+                  ? null
+                  : (value) {
+                      if (value == null) return;
+                      setState(() {
+                        controller.text = value;
+                        if (identical(controller, _provider)) _model.clear();
+                      });
+                    },
+            ),
+          ],
+        ],
+      ),
+    );
+  }
 }
 
 /// A settings section on its own page. Rebuilds with the controller state.
@@ -900,4 +1908,190 @@ class _SettingsPage extends StatelessWidget {
         keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
         children: [const SizedBox(height: 8), builder(context)],
       );
+}
+
+// ── Agent Mesh Sheet ────────────────────────────────────────────────────────
+
+class _AgentMeshSheet extends StatefulWidget {
+  const _AgentMeshSheet({super.key});
+
+  @override
+  State<_AgentMeshSheet> createState() => _AgentMeshSheetState();
+}
+
+class _AgentMeshSheetState extends State<_AgentMeshSheet> {
+  final _hostController = TextEditingController();
+  final _portController = TextEditingController(text: '22');
+  final _userController = TextEditingController();
+  final _passwordController = TextEditingController();
+  final _showPassword = false.obs;
+
+  @override
+  void dispose() {
+    _hostController.dispose();
+    _portController.dispose();
+    _userController.dispose();
+    _passwordController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _saveHost() async {
+    final host = _hostController.text.trim();
+    if (host.isEmpty) {
+      showToast('Enter host', 'Enter the SSH host address.',
+          tone: ToastTone.error);
+      return;
+    }
+    await Get.find<SettingsController>().addAgentMeshHost(
+        host: AgentMeshHost(
+      id: '',
+      host: host,
+      port: int.tryParse(_portController.text.trim()) ?? 22,
+      user: _userController.text.trim(),
+      password: _passwordController.text.trim().isEmpty
+          ? null
+          : _passwordController.text,
+    ));
+    _hostController.clear();
+    _portController.text = '22';
+    _userController.clear();
+    _passwordController.clear();
+    showToast('Saved', 'Host added: $host', tone: ToastTone.success);
+  }
+
+  Future<void> _connect(String id) async {
+    await Get.find<SettingsController>().connectAgentMeshHost(id);
+    showToast('Connected', 'Connected.', tone: ToastTone.success);
+  }
+
+  Future<void> _remove(String id) async {
+    await Get.find<SettingsController>().removeAgentMeshHost(id);
+    showToast('Removed', 'Host removed.', tone: ToastTone.success);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final t = AppTokens.of(context);
+    final controller = Get.find<SettingsController>();
+    return Obx(() {
+      final mesh = Get.find<AgentMeshService>();
+      final hosts = controller.agentMeshHosts.toList();
+      final currentId = mesh.currentHostId.value;
+      final connected = controller.agentMeshConnected.value;
+      final host = mesh.currentHost;
+      return Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (hosts.isEmpty)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+              child: Text(
+                  'No hosts yet. Add one to connect an SSH host that runs '
+                  'tmux agents via agentctl.',
+                  style: t.small),
+            ),
+          if (hosts.isNotEmpty)
+            AppGroup(dividerIndent: 60, children: [
+              for (final h in hosts)
+                AppRow(
+                  icon: Icons.link_rounded,
+                  title: h.host,
+                  subtitle: '${h.host}:${h.port} · ${h.user}',
+                  selected: currentId == h.id,
+                  trailing: IconButton(
+                    tooltip: 'Remove',
+                    icon: Icon(Icons.delete_outline_rounded,
+                        size: 18, color: t.red),
+                    onPressed: () => _remove(h.id),
+                  ),
+                  onTap: () => _connect(h.id),
+                ),
+            ]),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 10, 16, 0),
+            child: Row(children: [
+              Expanded(
+                child: Text(
+                  connected && host != null
+                      ? 'Connected to ${host.host}:${host.port}'
+                      : 'No host connected',
+                  style: t.caption,
+                ),
+              ),
+              if (connected)
+                PillButton(
+                    label: 'Disconnect',
+                    onPressed: controller.disconnectAgentMesh),
+              const SizedBox(width: 8),
+              if (currentId != null && currentId.isNotEmpty)
+                PillButton(
+                    label: 'Connect',
+                    primary: true,
+                    onPressed: () => _connect(currentId)),
+            ]),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 10, 16, 16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                AppField(
+                  label: 'Host (SSH)',
+                  child: TextField(
+                    controller: _hostController,
+                    textCapitalization: TextCapitalization.none,
+                    decoration: appInputDecoration(context, hint: 'vm.lan'),
+                  ),
+                ),
+                AppField(
+                  label: 'Port',
+                  child: TextField(
+                    controller: _portController,
+                    decoration: appInputDecoration(context, hint: '22'),
+                  ),
+                ),
+                AppField(
+                  label: 'User',
+                  child: TextField(
+                    controller: _userController,
+                    decoration: appInputDecoration(context, hint: 'root'),
+                  ),
+                ),
+                AppField(
+                  label: 'Password (optional)',
+                  helper: 'Used only when the host asks for a password.',
+                  child: TextField(
+                    controller: _passwordController,
+                    obscureText: !_showPassword.value,
+                    decoration: appInputDecoration(
+                      context,
+                      suffix: IconButton(
+                        tooltip: _showPassword.value
+                            ? 'Hide password'
+                            : 'Show password',
+                        onPressed: () =>
+                            _showPassword.value = !_showPassword.value,
+                        icon: Icon(
+                          _showPassword.value
+                              ? Icons.visibility_off_rounded
+                              : Icons.visibility_rounded,
+                          size: 18,
+                          color: t.accent,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                PillButton(
+                    label: 'Save host', primary: true, onPressed: _saveHost),
+              ],
+            ),
+          ),
+        ],
+      );
+    });
+  }
 }

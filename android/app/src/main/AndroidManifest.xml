@@ -3,6 +3,12 @@
 
     <!-- Permissions for AI Chat -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Android 17+: all LAN traffic (mesh, cluster worker, shared storage,
+         local servers) is gated behind this runtime permission. -->
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
+    <!-- LAN model share: receive UDP discovery broadcasts -->
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
@@ -21,8 +27,7 @@
         android:label="PrivateLM"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher"
-        android:largeHeap="true"
-        android:extractNativeLibs="true">
+        android:largeHeap="true">
         <activity
             android:name=".MainActivity"
             android:exported="true"
@@ -43,6 +48,13 @@
         </activity>
 
 
+
+        <!-- Keeps the local Tarkh (quanta_core) model server alive. -->
+        <service
+            android:name=".TarkhForegroundService"
+            android:enabled="true"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
 
         <service
             android:name="id.flutter.flutter_background_service.BackgroundService"
@@ -73,6 +85,16 @@
                 android:resource="@xml/update_file_paths" />
         </provider>
 
+        <!-- Shizuku binder bridge. INTERACT_ACROSS_USERS_FULL protects the
+             provider from access by normal apps. -->
+        <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            android:authorities="${applicationId}.shizuku"
+            android:multiprocess="false"
+            android:enabled="true"
+            android:exported="true"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+
         <meta-data
             android:name="flutterEmbedding"
             android:value="2" />
@@ -83,5 +105,7 @@
             <action android:name="android.intent.action.PROCESS_TEXT"/>
             <data android:mimeType="text/plain"/>
         </intent>
+        <!-- Android 11+ package visibility: needed to detect the Shizuku app. -->
+        <package android:name="moe.shizuku.privileged.api" />
     </queries>
 </manifest>

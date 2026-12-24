@@ -5,6 +5,7 @@ import '../models/task_model.dart';
 import '../services/hive_service.dart';
 import '../services/inference_service.dart';
 import '../services/cloud_service.dart';
+import '../services/system_ai_service.dart';
 
 class TaskController extends GetxController {
   final HiveService _hive = Get.find<HiveService>();
@@ -65,6 +66,13 @@ Steps:''';
       if (mode == 'local') {
         final inference = Get.find<InferenceService>();
         response = await inference.generate(prompt: planPrompt);
+      } else if (mode == 'system') {
+        final systemAi = Get.find<SystemAiService>();
+        response = await systemAi.generate(
+          prompt: planPrompt,
+          systemPrompt:
+              'You are an Android automation planner. Reply with the numbered steps only.',
+        );
       } else {
         final cloud = Get.find<CloudService>();
         response = await cloud.sendMessage(messages: [

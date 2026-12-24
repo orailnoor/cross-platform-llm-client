@@ -1,0 +1,18 @@
+[Unit]
+Description=PrivateLM Flint failover API router
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=jonas
+WorkingDirectory=/home/jonas/free_localai
+Environment=FLINT_NODES=http://192.168.1.109:8081,http://192.168.1.59:8081,http://192.168.1.109:8082
+Environment=FLINT_ROUTER_HOST=0.0.0.0
+Environment=FLINT_ROUTER_PORT=8090
+ExecStart=/usr/bin/dart run flint_router.dart
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target

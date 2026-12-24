@@ -26,12 +26,13 @@ Future<List<String>> getDownloadedModels(String modelsDir) async {
       .listSync()
       .where((f) =>
           f.path.endsWith('.gguf') ||
+          f.path.endsWith('.tarkh') ||
           f.path.endsWith('.litertlm') ||
           f.path.endsWith('.safetensors') ||
           f.path.endsWith('.coreml') ||
           f.path.endsWith('.mlpackage') ||
           f.path.endsWith('.mlmodelc'))
-      .map((f) => f.path.split('/').last)
+      .map((f) => f.path.split(RegExp(r'[\\/]')).last)
       .toList();
 }
 

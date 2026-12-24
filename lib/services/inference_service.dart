@@ -45,6 +45,14 @@ class InferenceService extends GetxService {
   final loadedModelRuntime = ''.obs;
   final loadedBackend = ''.obs;
 
+  @override
+  void onClose() {
+    super.onClose();
+    // Release the native engine / loaded model when the GetX service is torn
+    // down — never hold a multi-GB llama.cpp model for the process lifetime.
+    unawaited(unloadModel());
+  }
+
   /// Whether the current platform supports local inference.
   bool get supportsLocalInference => platform.supportsLocalInference;
 
@@ -121,8 +129,9 @@ class InferenceService extends GetxService {
           ) ??
           AppConstants.defaultContextSize;
 
-      final finalContextSize =
-          isLiteRt ? contextSize.clamp(512, 4096) : contextSize;
+      final finalContextSize = isLiteRt
+          ? contextSize.clamp(512, AppConstants.liteRtMaxContextSize)
+          : contextSize.clamp(512, AppConstants.ggufContextSizeSteps.last);
 
       final lastLoadedContext =
           _hive.getSetting<int>('last_loaded_context_size') ?? 0;
@@ -135,8 +144,15 @@ class InferenceService extends GetxService {
       // then runs its share on the CPU.
       var clusterWorkers = 0;
       if (!isLiteRt && Get.isRegistered<ClusterService>()) {
+        // Last line of defence: cluster planning must never leave this load
+        // flag set forever (a wedged worker used to block every later load).
         clusterWorkers = await Get.find<ClusterService>()
-            .applyForNextLoad(modelPath, modelName: modelName);
+            .applyForNextLoad(modelPath, modelName: modelName)
+            .timeout(const Duration(seconds: 60), onTimeout: () {
+          Get.find<AppLogService>().error(
+              'Cluster planning timed out; loading on this device only');
+          return 0;
+        });
       }
 
       final requestedModelName = modelName ?? modelPath.split('/').last;

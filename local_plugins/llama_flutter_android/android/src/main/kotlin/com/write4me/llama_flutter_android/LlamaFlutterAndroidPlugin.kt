@@ -79,8 +79,14 @@ class LlamaFlutterAndroidPlugin : FlutterPlugin, LlamaHostApi, ActivityAware {
                 nativeLoadModel(
                     config.modelPath,
                     config.nThreads,
+                    config.nThreadsBatch ?: 0L,
                     config.contextSize,
-                    config.nGpuLayers ?: 0L
+                    config.nGpuLayers ?: 0L,
+                    config.nBatch ?: 0L,
+                    config.nUbatch ?: 0L,
+                    config.flashAttn ?: -1L,
+                    config.kvTypeK ?: "",
+                    config.kvTypeV ?: ""
                 ) { progress ->
                     scope.launch {
                         withContext(Dispatchers.Main) {
@@ -535,8 +541,14 @@ class LlamaFlutterAndroidPlugin : FlutterPlugin, LlamaHostApi, ActivityAware {
     private external fun nativeLoadModel(
         path: String,
         nThreads: Long,
+        nThreadsBatch: Long,
         contextSize: Long,
         nGpuLayers: Long,
+        nBatch: Long,
+        nUbatch: Long,
+        flashAttn: Long,
+        kvTypeK: String,
+        kvTypeV: String,
         progressCallback: (Double) -> Unit
     )
 

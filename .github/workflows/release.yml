@@ -1,0 +1,528 @@
+name: Build and publish release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing SemVer tag (for example v1.0.19 or v1.0.19-beta.1)
+        required: true
+        type: string
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  # 3.50.0 has a Linux rendering regression on some multi-GPU/multi-monitor
+  # machines (window content painted offset, black background). 3.47.9 is
+  # verified to render correctly on the same machine.
+  FLUTTER_VERSION: '3.47.9'
+
+jobs:
+  resolve:
+    name: Resolve release source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      prerelease: ${{ steps.tag.outputs.prerelease }}
+      android_apk: ${{ steps.tag.outputs.android_apk }}
+      android_aab: ${{ steps.tag.outputs.android_aab }}
+      commit: ${{ steps.source.outputs.commit }}
+    steps:
+      - name: Validate version tag
+        id: tag
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          git check-ref-format "refs/tags/$RELEASE_TAG"
+          python3 - <<'PYTHON'
+          import os
+          import re
+
+          tag = os.environ["RELEASE_TAG"]
+          # SemVer: only a hyphen-delimited prerelease identifier changes signing mode.
+          # Build metadata (+...) alone never permits debug signing.
+          match = re.fullmatch(
+              r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+              r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
+              r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?",
+              tag,
+          )
+          if not match:
+              raise SystemExit("Release tag must be v followed by valid SemVer (e.g. v1.0.19-beta.1)")
+          pre = match.group(4)
+          if pre and any(part.isdigit() and len(part) > 1 and part.startswith("0")
+                         for part in pre.split(".")):
+              raise SystemExit("Numeric SemVer prerelease identifiers cannot have leading zeroes")
+          apk = "app-debug-signed-test.apk" if pre else "app-release.apk"
+          aab = "app-debug-signed-test.aab" if pre else "app-release.aab"
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"tag={tag}\nprerelease={'true' if pre else 'false'}\n"
+                           f"android_apk={apk}\nandroid_aab={aab}\n")
+          PYTHON
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ steps.tag.outputs.tag }}
+          persist-credentials: false
+      - name: Record the exact source commit
+        id: source
+        run: printf 'commit=%s\n' "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  android:
+    name: Android APK and App Bundle
+    runs-on: ubuntu-24.04
+    needs: resolve
+    timeout-minutes: 60
+    steps:
+      - name: Check out release source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.commit }}
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Install Android SDK components
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: Install Android NDK and shader compiler
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-38.0-beta1" "build-tools;36.0.0" \
+            "ndk;27.0.12077973" "cmake;3.22.1"
+          sudo apt-get update
+          sudo apt-get install -y glslc
+
+      # AGP resolves compileSdk 38 to the Android 18 platform package
+      # (version 38.0). The beta ships under the id "platforms;android-38.0-beta1",
+      # so relocate it to the expected folder and fix the package metadata.
+      - name: Align Android 18 beta platform with AGP naming
+        run: |
+          if [ -d "$ANDROID_HOME/platforms/android-38.0-beta1" ]; then
+            mv "$ANDROID_HOME/platforms/android-38.0-beta1" "$ANDROID_HOME/platforms/android-38.0"
+            sed -i 's#platforms;android-38.0-beta1#platforms;android-38.0#' "$ANDROID_HOME/platforms/android-38.0/package.xml"
+            printf '%s\n' 'Pkg.Desc=Android SDK Platform 38.0' 'Pkg.UserSrc=false' 'Platform.Version=38.0' 'Platform.CodeName=' 'Pkg.Revision=1' 'AndroidVersion.ApiLevel=38' 'AndroidVersion.CodeName=' 'AndroidVersion.ExtensionLevel=25' 'AndroidVersion.IsBaseSdk=true' 'AndroidVersion.PreviewSdkInt=0' 'AndroidVersion.BetaVersion=0' 'Layoutlib.Api=15' 'Layoutlib.Revision=1' 'Platform.MinToolsRev=22' > "$ANDROID_HOME/platforms/android-38.0/source.properties"
+          fi
+
+      # Stable versions fail closed without the persistent release key.
+      # Only validated SemVer prerelease tags use the explicitly marked debug signing path.
+      - name: Prepare stable release signing from repository secrets
+        if: needs.resolve.outputs.prerelease == 'false'
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          python3 - <<'PY'
+          import base64
+          import os
+          from pathlib import Path
+
+          names = ("ANDROID_KEYSTORE_BASE64", "ANDROID_KEYSTORE_PASSWORD",
+                   "ANDROID_KEY_ALIAS", "ANDROID_KEY_PASSWORD")
+          missing = [name for name in names if not os.environ.get(name)]
+          if missing:
+              raise SystemExit("Missing Android release signing secrets: " + ", ".join(missing)
+                               + ". Use a valid SemVer prerelease tag for debug-signed test builds.")
+          os.umask(0o077)
+          key = Path(os.environ["RUNNER_TEMP"]) / "privatelm-release.jks"
+          key.write_bytes(base64.b64decode("".join(os.environ[names[0]].split()), validate=True))
+
+          # java.util.Properties.load expects ISO-8859-1 with Unicode/backslash escaping.
+          def escape(value):
+              units = value.encode("utf-16-be", "surrogatepass")
+              return "".join("\\u%04x" % int.from_bytes(units[i:i+2], "big")
+                             for i in range(0, len(units), 2))
+
+          props = {
+              "storeFile": str(key),
+              "storePassword": os.environ[names[1]],
+              "keyAlias": os.environ[names[2]],
+              "keyPassword": os.environ[names[3]],
+          }
+          Path("android/key.properties").write_text(
+              "".join(f"{name}={escape(value)}\n" for name, value in props.items()),
+              encoding="ascii",
+          )
+          PY
+
+      - name: Build stable Android packages
+        if: needs.resolve.outputs.prerelease == 'false'
+        env:
+          PRIVATELM_ALLOW_DEBUG_RELEASE_SIGNING: 'false'
+        run: |
+          set -euo pipefail
+          flutter config --jdk-dir "$JAVA_HOME"
+          flutter pub get
+          flutter build apk --release
+          flutter build appbundle --release
+
+      - name: Build prerelease Android test packages (debug signing)
+        if: needs.resolve.outputs.prerelease == 'true'
+        run: |
+          set -euo pipefail
+          # Never read or generate production signing material for test packages.
+          test ! -e android/key.properties || { echo 'Unexpected release signing config in prerelease checkout'; exit 1; }
+          flutter config --jdk-dir "$JAVA_HOME"
+          flutter pub get
+          flutter build apk --debug
+          # Exercise the release app-bundle compilation too, but sign only with the runner debug key.
+          PRIVATELM_ALLOW_DEBUG_RELEASE_SIGNING=true flutter build appbundle --release
+
+      - name: Verify signing mode and collect Android packages
+        env:
+          PRERELEASE: ${{ needs.resolve.outputs.prerelease }}
+          APK_ASSET: ${{ needs.resolve.outputs.android_apk }}
+          AAB_ASSET: ${{ needs.resolve.outputs.android_aab }}
+        run: |
+          set -euo pipefail
+          case "$PRERELEASE" in
+            true) apk=build/app/outputs/flutter-apk/app-debug.apk ;;
+            false) apk=build/app/outputs/flutter-apk/app-release.apk ;;
+            *) echo 'Unrecognized release signing mode'; exit 1 ;;
+          esac
+          aab=build/app/outputs/bundle/release/app-release.aab
+          test -s "$apk" && test -s "$aab"
+          apk_cert=$("$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$apk")
+          LC_ALL=C jarsigner -verify "$aab" | grep '^jar verified\.'
+          aab_cert=$(LC_ALL=C keytool -printcert -jarfile "$aab")
+          if [[ "$PRERELEASE" == true ]]; then
+            grep -q 'CN=Android Debug' <<< "$apk_cert"
+            grep -q 'CN=Android Debug' <<< "$aab_cert"
+          elif grep -q 'CN=Android Debug' <<< "$apk_cert" || grep -q 'CN=Android Debug' <<< "$aab_cert"; then
+            echo 'Refusing Android debug-signed assets for stable release'
+            exit 1
+          fi
+          mkdir -p release-assets
+          cp "$apk" "release-assets/$APK_ASSET"
+          cp "$aab" "release-assets/$AAB_ASSET"
+
+      - name: Remove release signing material
+        if: always()
+        run: rm -f android/key.properties "$RUNNER_TEMP/privatelm-release.jks"
+
+      - name: Upload Android packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-packages
+          path: release-assets/
+          if-no-files-found: error
+
+  ios:
+    name: iOS unsigned IPA
+    runs-on: macos-latest
+    needs: resolve
+    timeout-minutes: 90
+    steps:
+      - name: Check out release source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.commit }}
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Fetch packages
+        run: flutter pub get
+
+      - name: Build Tarkh engine for iOS
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/tarkh" && cd "$RUNNER_TEMP/tarkh"
+          git init -q
+          git remote add origin https://github.com/RubenTorney/tarkh
+          git fetch -q --depth 1 origin da22d06d52ca565d2516dbdec007c58e049e956a
+          git checkout -q FETCH_HEAD
+          TARKH_REPO="$RUNNER_TEMP/tarkh" bash "$GITHUB_WORKSPACE/tool/build_tarkh_apple.sh"
+
+      - name: Build vendored llama.cpp for iOS
+        run: |
+          command -v cmake >/dev/null || brew install cmake
+          command -v ninja >/dev/null || brew install ninja
+          bash local_plugins/llama_flutter_android/scripts/build_llama_ios.sh
+
+      - name: Build iOS app (no codesign)
+        run: flutter build ios --release --no-codesign
+
+      - name: Package unsigned IPA
+        run: |
+          set -e
+          APP=build/ios/iphoneos/Runner.app
+          test -d "$APP"
+          rm -rf build/ipa && mkdir -p build/ipa/Payload
+          cp -R "$APP" build/ipa/Payload/Runner.app
+          ( cd build/ipa && zip -qry ../PrivateLM-ios-unsigned.ipa Payload )
+
+      - name: Upload iOS IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-ipa
+          path: build/PrivateLM-ios-unsigned.ipa
+          if-no-files-found: error
+      # Installing needs re-signing (Sideloadly / AltStore / TrollStore or an
+      # Apple Developer certificate); bundle id com.orailnoor.privatelm.
+
+  linux:
+    name: Linux desktop bundle
+    runs-on: ubuntu-24.04
+    needs: resolve
+    timeout-minutes: 60
+    steps:
+      - name: Check out release source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.commit }}
+          submodules: false
+          persist-credentials: false
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Install Linux and Vulkan dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            clang cmake ninja-build pkg-config \
+            libgtk-3-dev libblkid-dev liblzma-dev libstdc++-12-dev \
+            libvulkan-dev vulkan-tools spirv-headers spirv-tools glslc
+
+      - name: Build Linux bundle
+        env:
+          PLM_PORTABLE_BUILD: '1'
+        run: |
+          flutter pub get
+          flutter build linux --release
+          test -x build/linux/x64/release/bundle/privatelm
+          tar -C build/linux/x64/release -czf privatelm-linux-x64.tar.gz bundle
+
+      - name: Package Linux AppImage
+        run: |
+          set -euxo pipefail
+          app_dir="$PWD/AppDir"
+          mkdir -p "$app_dir/usr/bin" \
+            "$app_dir/usr/share/applications" \
+            "$app_dir/usr/share/icons/hicolor/512x512/apps"
+          cp -a build/linux/x64/release/bundle/. "$app_dir/usr/bin/"
+          cp assets/icons/appicon.png \
+            "$app_dir/usr/share/icons/hicolor/512x512/apps/privatelm.png"
+          cp assets/icons/appicon.png "$app_dir/privatelm.png"
+          cat > "$app_dir/AppRun" <<'EOF'
+          #!/bin/sh
+          exec "$(dirname "$0")/usr/bin/privatelm" "$@"
+          EOF
+          chmod +x "$app_dir/AppRun"
+          cat > "$app_dir/privatelm.desktop" <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=PrivateLM
+          Comment=Local and cloud LLM assistant
+          Exec=privatelm
+          Icon=privatelm
+          Categories=Utility;
+          Terminal=false
+          EOF
+          curl --fail --location --retry 5 \
+            --output appimagetool.AppImage \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x appimagetool.AppImage
+          ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 \
+            ./appimagetool.AppImage "$app_dir" privatelm-linux-x86_64.AppImage
+
+      - name: Upload Linux package
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-package
+          path: |
+            privatelm-linux-x64.tar.gz
+            privatelm-linux-x86_64.AppImage
+          if-no-files-found: error
+
+  windows:
+    name: Windows desktop bundle
+    runs-on: windows-2022
+    needs: resolve
+    timeout-minutes: 60
+    steps:
+      # Stable Diffusion is a mobile plugin; skip its deep CUTLASS tree on desktop.
+      - name: Enable long Git paths before checkout
+        shell: pwsh
+        run: git config --global core.longpaths true
+      - name: Check out release source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.commit }}
+          submodules: false
+          persist-credentials: false
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Build Windows bundle
+        env:
+          CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+        run: |
+          flutter pub get
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          flutter build windows --release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path 'build/windows/x64/runner/Release/privatelm.exe' -PathType Leaf)) { throw 'Windows executable missing' }
+          Compress-Archive -Path build/windows/x64/runner/Release/* -DestinationPath privatelm-windows-x64.zip -Force
+
+      - name: Upload Windows package
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-package
+          path: privatelm-windows-x64.zip
+          if-no-files-found: error
+
+  macos:
+    name: macOS application (not notarized)
+    runs-on: macos-latest
+    needs: resolve
+    timeout-minutes: 60
+    steps:
+      - name: Check out release source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.commit }}
+          submodules: false
+          persist-credentials: false
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Build and package macOS app
+        run: |
+          set -euo pipefail
+          flutter pub get
+          flutter build macos --release
+          test -n "$(find build/macos/Build/Products/Release -maxdepth 1 -name '*.app' -type d -print -quit)"
+          ( cd build/macos/Build/Products/Release && zip -qry "$GITHUB_WORKSPACE/privatelm-macos.zip" . )
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-package
+          path: privatelm-macos.zip
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub release
+    needs: [resolve, android, ios, linux, windows, macos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Verify release tag still points to the built commit
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ needs.resolve.outputs.tag }}
+          persist-credentials: false
+      - run: test "$(git rev-parse HEAD)" = "$BUILT_COMMIT"
+        env:
+          BUILT_COMMIT: ${{ needs.resolve.outputs.commit }}
+
+      - name: Download Android packages
+        uses: actions/download-artifact@v4
+        with:
+          name: android-packages
+          path: release
+
+      - name: Download iOS IPA
+        uses: actions/download-artifact@v4
+        with:
+          name: ios-ipa
+          path: release
+
+      - name: Download Linux package
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-package
+          path: release
+
+      - name: Download Windows package
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-package
+          path: release
+
+      - name: Download macOS archive
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-package
+          path: release
+
+      - name: Check all expected release files
+        env:
+          APK_ASSET: ${{ needs.resolve.outputs.android_apk }}
+          AAB_ASSET: ${{ needs.resolve.outputs.android_aab }}
+        run: |
+          set -euo pipefail
+          test -n "$APK_ASSET" && test -n "$AAB_ASSET"
+          for file in "$APK_ASSET" "$AAB_ASSET" PrivateLM-ios-unsigned.ipa \
+            privatelm-linux-x64.tar.gz privatelm-linux-x86_64.AppImage \
+            privatelm-windows-x64.zip privatelm-macos.zip; do
+            test -s "release/$file" || { echo "Missing release/$file"; exit 1; }
+          done
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.resolve.outputs.tag }}
+          target_commitish: ${{ needs.resolve.outputs.commit }}
+          name: ${{ needs.resolve.outputs.prerelease == 'true' && format('{0} (debug-signed test prerelease)', needs.resolve.outputs.tag) || needs.resolve.outputs.tag }}
+          prerelease: ${{ needs.resolve.outputs.prerelease == 'true' }}
+          make_latest: ${{ needs.resolve.outputs.prerelease == 'true' && 'false' || 'true' }}
+          body: ${{ needs.resolve.outputs.prerelease == 'true' && 'Android APK and AAB are test-only, signed with a temporary debug key. They are not Play Store releases and cannot update an existing app signed with a different key. Use a separate test device/profile for a fresh installation; do not uninstall your existing app without backing up its data. Every test build may use a different debug signer.' || '' }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            release/${{ needs.resolve.outputs.android_apk }}
+            release/${{ needs.resolve.outputs.android_aab }}
+            release/PrivateLM-ios-unsigned.ipa
+            release/privatelm-linux-x64.tar.gz
+            release/privatelm-linux-x86_64.AppImage
+            release/privatelm-windows-x64.zip
+            release/privatelm-macos.zip
