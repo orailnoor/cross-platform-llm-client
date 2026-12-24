@@ -724,6 +724,114 @@ void main() {
     );
   });
 
+  group('target changes during a turn', () {
+    void succeed(FakeT3WsChannel channel, Map request, Object value) {
+      channel.receive(jsonEncode({
+        '_tag': 'Exit',
+        'requestId': request['id'],
+        'exit': {'_tag': 'Success', 'value': value},
+      }));
+    }
+
+    test('pending full-access launch cannot be cached under supervised mode',
+        () async {
+      final channels = <FakeT3WsChannel>[];
+      final service = createService(channels);
+      await hive.setSetting(AppConstants.keyT3RuntimeMode, 'full-access');
+      await service.connect();
+      final oldChannel = channels.single;
+      final pending = service.sendMessage(text: 'do the task');
+      final failed = expectLater(pending, throwsA(isA<StateError>()));
+      await Future<void>.delayed(Duration.zero);
+      final launch = oldChannel.requests().single;
+      expect(launch['tag'], 'orchestration.launchThread');
+      expect((launch['payload'] as Map)['runtimeMode'], 'full-access');
+
+      final save = service.saveConnectionSettings(
+        url: service.serverUrl,
+        accessToken: service.token,
+        project: 'project-2',
+        provider: service.providerInstanceId,
+        model: service.modelId,
+        mode: 'approval-required',
+      );
+      succeed(oldChannel, launch, {'threadId': 'stale-full-access-thread'});
+      await save;
+      await failed;
+
+      expect(service.cachedThreadId, isNull);
+      expect(hive.getSetting<String>(AppConstants.keyT3ThreadRuntimeMode), '');
+      expect(service.runtimeMode, 'approval-required');
+      expect(service.isConnected.value, isFalse);
+      expect(oldChannel.requests().where(
+        (request) => request['tag'] == 'orchestration.dispatchCommand',
+      ), isEmpty);
+
+      await service.connect();
+      final newChannel = channels.last;
+      final fresh = service.openThread();
+      await Future<void>.delayed(Duration.zero);
+      final freshLaunch = newChannel.requests().single;
+      expect(freshLaunch['tag'], 'orchestration.launchThread');
+      expect((freshLaunch['payload'] as Map)['runtimeMode'], 'approval-required');
+      expect((freshLaunch['payload'] as Map)['projectId'], 'project-2');
+      succeed(newChannel, freshLaunch, {'threadId': 'new-supervised-thread'});
+      expect(await fresh, 'new-supervised-thread');
+      expect(service.cachedThreadId, 'new-supervised-thread');
+      expect(hive.getSetting<String>(AppConstants.keyT3ThreadRuntimeMode),
+          'approval-required');
+    });
+
+    test('changing settings during subscription prevents stale prompt dispatch',
+        () async {
+      final channels = <FakeT3WsChannel>[];
+      final service = createService(channels);
+      await service.connect();
+      final old = channels.single;
+      final pending = service.sendMessage(text: 'prompt for old project');
+      final failed = expectLater(pending, throwsA(isA<StateError>()));
+      await Future<void>.delayed(Duration.zero);
+      final launch = old.requests().single;
+      succeed(old, launch, {'threadId': 'old-project-thread'});
+      // Hive persists the thread asynchronously before the subscribe request.
+      for (var i = 0; i < 50 && old.requests().length < 2; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 5));
+      }
+      final subscribe = old.requests().last;
+      expect(subscribe['tag'], 'orchestration.subscribeThread');
+
+      await service.saveConnectionSettings(
+        url: service.serverUrl,
+        accessToken: service.token,
+        project: 'project-2',
+        provider: service.providerInstanceId,
+        model: service.modelId,
+        mode: service.runtimeMode,
+      );
+      await failed;
+      expect(service.cachedThreadId, isNull);
+      expect(old.requests().where(
+        (request) => request['tag'] == 'orchestration.dispatchCommand',
+      ), isEmpty);
+    });
+
+    test('full access requires explicit project selection', () async {
+      final service = createService([]);
+      await expectLater(
+        service.saveConnectionSettings(
+          url: service.serverUrl,
+          accessToken: service.token,
+          project: '',
+          provider: service.providerInstanceId,
+          model: service.modelId,
+          mode: 'full-access',
+        ),
+        throwsFormatException,
+      );
+      expect(service.runtimeMode, 'approval-required');
+    });
+  });
+
   group('server defaults', () {
     test(
       'ensureLaunchDefaults fills empty launch settings from the server',

@@ -1354,15 +1354,27 @@ class _T3SettingsSectionState extends State<_T3SettingsSection> {
   Future<void> _persist() async {
     final url = T3AgentService.normalizeServerUrl(_url.text);
     if (_runtimeMode == 'full-access' &&
+        (_project.text.trim().isEmpty ||
+            _provider.text.trim().isEmpty ||
+            _model.text.trim().isEmpty)) {
+      throw const FormatException(
+        'Choose a project, provider and model before enabling full access.',
+      );
+    }
+    if (_runtimeMode == 'full-access' &&
         (_agent.runtimeMode != 'full-access' ||
             url != _endpointIdentity(_agent.serverUrl) ||
-            _token.text.trim() != _agent.token)) {
+            _token.text.trim() != _agent.token ||
+            _project.text.trim() != _agent.projectId ||
+            _provider.text.trim() != _agent.providerInstanceId ||
+            _model.text.trim() != _agent.modelId)) {
       final allow = await showDialog<bool>(
         context: context,
         builder: (ctx) => AlertDialog(
           title: const Text('Allow full access?'),
-          content: const Text(
-            'T3 Code will run without the normal sandbox and approval checks. '
+          content: Text(
+            'T3 Code will run without the normal sandbox and approval checks '
+            'on project "${_project.text.trim()}" at $url. '
             'Use this only for a trusted server and project.',
           ),
           actions: [
@@ -1472,6 +1484,7 @@ class _T3SettingsSectionState extends State<_T3SettingsSection> {
           _applyDefaults(config);
         });
         await _persist();
+        if (!_agent.isConnected.value) await _agent.connect();
         if (!mounted) return;
         showToast(
           'T3 Code',
@@ -1599,6 +1612,7 @@ class _T3SettingsSectionState extends State<_T3SettingsSection> {
                         ? null
                         : (value) async {
                             await _agent.setAutoConnect(value);
+                            if (value) unawaited(_agent.maybeAutoConnect());
                             if (mounted) setState(() {});
                           },
                   ),

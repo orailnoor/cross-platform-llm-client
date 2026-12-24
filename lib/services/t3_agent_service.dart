@@ -170,6 +170,8 @@ class T3AgentService extends GetxService {
   static const Duration _maxReconnectDelay = Duration(seconds: 30);
 
   _T3WsRpc? _rpc;
+  String? _connectedBase;
+  String? _connectedToken;
   Future<void>? _connecting;
   Future<List<String>>? _discovery;
   DateTime? _lastAutoConnectAt;
@@ -197,6 +199,7 @@ class T3AgentService extends GetxService {
   bool _disposed = false;
   bool _stopping = false;
   bool _savingSettings = false;
+  int _targetGeneration = 0;
 
   int bytesSent = 0;
   int bytesReceived = 0;
@@ -253,34 +256,38 @@ class T3AgentService extends GetxService {
       throw const FormatException('Set the server URL before its token.');
     }
     final newMode = mode == 'full-access' ? 'full-access' : 'approval-required';
+    if (newMode == 'full-access' &&
+        (project.trim().isEmpty || provider.trim().isEmpty || model.trim().isEmpty)) {
+      throw const FormatException(
+        'Choose a project, provider and model before enabling full access.',
+      );
+    }
     final endpointChanged = normalized != serverUrl || newToken != token;
     final targetChanged = endpointChanged ||
         project.trim() != projectId ||
         provider.trim() != providerInstanceId ||
         model.trim() != modelId ||
         newMode != runtimeMode;
+    if (!targetChanged) return;
     _savingSettings = true;
     try {
-      if (targetChanged) {
-        if (endpointChanged || _sessions.isNotEmpty || _connecting != null) {
-          await disconnect();
-          try {
-            await _connecting;
-          } catch (_) {
-            // A stopped attempt must not prevent saving the new settings.
-          }
-          _lastAutoConnectAt = null;
-        } else {
-          await _flushSequenceWrites();
-        }
-        _textByItemId.clear();
-        _runStatusByThread.clear();
-        _lastFinalTextByThread.clear();
-        _sequenceByThreadId.clear();
-        currentSessionTitle.value = '';
-        currentSessionState.value = '';
-        lastError.value = '';
+      // A launch or projection RPC can be pending before a stream session
+      // exists. Invalidate every asynchronous operation before any await.
+      _targetGeneration++;
+      await disconnect();
+      try {
+        await _connecting;
+      } catch (_) {
+        // A stopped attempt must not prevent saving the new settings.
       }
+      _lastAutoConnectAt = null;
+      _textByItemId.clear();
+      _runStatusByThread.clear();
+      _lastFinalTextByThread.clear();
+      _sequenceByThreadId.clear();
+      currentSessionTitle.value = '';
+      currentSessionState.value = '';
+      lastError.value = '';
       await _hive.settingsBox.putAll({
         AppConstants.keyT3ServerUrl: normalized,
         AppConstants.keyT3Token: newToken,
@@ -288,9 +295,9 @@ class T3AgentService extends GetxService {
         AppConstants.keyT3ProviderInstanceId: provider.trim(),
         AppConstants.keyT3ModelId: model.trim(),
         AppConstants.keyT3RuntimeMode: newMode,
-        if (targetChanged) AppConstants.keyT3ThreadId: '',
-        if (targetChanged) AppConstants.keyT3ThreadRuntimeMode: '',
-        if (targetChanged) AppConstants.keyT3Sequence: 0,
+        AppConstants.keyT3ThreadId: '',
+        AppConstants.keyT3ThreadRuntimeMode: '',
+        AppConstants.keyT3Sequence: 0,
       });
       notifySettingsChanged();
     } finally {
@@ -405,7 +412,11 @@ class T3AgentService extends GetxService {
         _connectSocket,
         wsUrlFor(base, ticket),
         onClosed: () => _onSocketClosed(token),
-        onFrame: _handleStreamFrame,
+        onFrame: (frame) {
+          if (identical(token, _connectionToken) && !_savingSettings) {
+            _handleStreamFrame(frame);
+          }
+        },
       );
       _T3WsRpc? rpc;
       try {
@@ -427,6 +438,8 @@ class T3AgentService extends GetxService {
         return;
       }
       _rpc = rpc;
+      _connectedBase = base;
+      _connectedToken = accessToken;
       isConnected.value = true;
       status.value = 'connected';
       _reconnectAttempts = 0;
@@ -453,6 +466,8 @@ class T3AgentService extends GetxService {
     }
     final rpc = _rpc;
     _rpc = null;
+    _connectedBase = null;
+    _connectedToken = null;
     if (rpc != null) await rpc.close();
     // Keep the resume cursor: never clobber a cached sequence with 0.
     await _flushSequenceWrites();
@@ -472,11 +487,14 @@ class T3AgentService extends GetxService {
         threadId != null &&
         _hive.getSetting<String>(AppConstants.keyT3ThreadRuntimeMode) ==
             runtimeMode) {
+      final generation = _targetGeneration;
+      final mode = runtimeMode;
       try {
         final projection = await rpc.request(
           'orchestration.getThreadProjection',
           {'threadId': threadId},
         );
+        _requireCurrentTarget(rpc, generation, mode);
         _applyProjection(threadId, projection);
         subscribe(threadId: threadId, afterSequence: cachedSequence);
       } catch (e) {
@@ -771,6 +789,8 @@ class T3AgentService extends GetxService {
   /// Projects are required; provider/model routes only exist on newer servers,
   /// so their absence just leaves the free-text pickers in place.
   Future<T3ServerConfig> fetchServerConfig() async {
+    final generation = _targetGeneration;
+    if (_savingSettings) throw StateError('T3 settings are being saved.');
     final base = _endpointBase;
     if (base.isEmpty) throw StateError('T3 Server-URL nicht konfiguriert.');
     final accessToken = token;
@@ -778,7 +798,10 @@ class T3AgentService extends GetxService {
     final projects = await _getJson('$base/api/projects', accessToken);
     final providers = await _getJsonOrNull('$base/api/provider', accessToken);
     final models = await _getJsonOrNull('$base/api/model', accessToken);
-    if (base != _endpointBase || accessToken != token) {
+    if (generation != _targetGeneration ||
+        _savingSettings ||
+        base != _endpointBase ||
+        accessToken != token) {
       throw StateError('T3 settings changed during discovery; refresh again.');
     }
     return T3ServerConfig(
@@ -798,8 +821,10 @@ class T3AgentService extends GetxService {
       return null;
     }
     if (serverUrl.isEmpty || token.isEmpty) return null;
+    final generation = _targetGeneration;
     try {
       final config = await fetchServerConfig();
+      if (_savingSettings || generation != _targetGeneration) return null;
       await applyServerDefaults(config);
       return config;
     } catch (e) {
@@ -811,6 +836,9 @@ class T3AgentService extends GetxService {
   /// Fills empty launch settings with the first server entries and persists
   /// them. Existing values are never overwritten.
   Future<void> applyServerDefaults(T3ServerConfig config) async {
+    if (_savingSettings) throw StateError('T3 settings are being saved.');
+    // Full access is approved for the exact explicit launch target.
+    if (runtimeMode == 'full-access') return;
     var project = projectId;
     var instance = providerInstanceId;
     var model = modelId;
@@ -828,20 +856,18 @@ class T3AgentService extends GetxService {
         model = config.models.first.selectionId;
       }
     }
-    var changed = false;
-    if (project.isNotEmpty && project != projectId) {
-      await _hive.setSetting(AppConstants.keyT3ProjectId, project);
-      changed = true;
+    final updates = <String, String>{
+      if (project.isNotEmpty && project != projectId)
+        AppConstants.keyT3ProjectId: project,
+      if (instance.isNotEmpty && instance != providerInstanceId)
+        AppConstants.keyT3ProviderInstanceId: instance,
+      if (model.isNotEmpty && model != modelId)
+        AppConstants.keyT3ModelId: model,
+    };
+    if (updates.isNotEmpty) {
+      await _hive.settingsBox.putAll(updates);
+      notifySettingsChanged();
     }
-    if (instance.isNotEmpty && instance != providerInstanceId) {
-      await _hive.setSetting(AppConstants.keyT3ProviderInstanceId, instance);
-      changed = true;
-    }
-    if (model.isNotEmpty && model != modelId) {
-      await _hive.setSetting(AppConstants.keyT3ModelId, model);
-      changed = true;
-    }
-    if (changed) notifySettingsChanged();
   }
 
   /// Saves nothing; connects with the current Hive settings and reads the
@@ -953,56 +979,107 @@ class T3AgentService extends GetxService {
 
   // ─── Threads & Messages ──────────────────────────
 
+  /// Reject a launch, projection or dispatch whose settings/connection were
+  /// replaced while waiting for an RPC reply. A stale operation must never
+  /// repopulate the cache or send work with the new connection.
+  ({String projectId, String providerInstanceId, String model})
+      get _launchSettings => (
+            projectId: projectId,
+            providerInstanceId: providerInstanceId,
+            model: modelId,
+          );
+
+  void _requireCurrentTarget(
+    _T3WsRpc rpc,
+    int generation,
+    String mode, {
+    ({String projectId, String providerInstanceId, String model})? target,
+  }) {
+    if (_savingSettings ||
+        generation != _targetGeneration ||
+        !identical(rpc, _rpc) ||
+        rpc.isClosed ||
+        _connectedBase != _endpointBase ||
+        _connectedToken != token ||
+        runtimeMode != mode ||
+        (target != null && target != _launchSettings)) {
+      throw StateError('T3 connection or settings changed. Please retry.');
+    }
+  }
+
   /// Thread the agent runs on. A cached [cachedThreadId] is verified with
   /// `orchestration.getThreadProjection`; otherwise a new thread is launched
-  /// and its id cached in Hive.
+  /// and its id cached in Hive only under the permissions that launched it.
   Future<String> openThread() async {
     final rpc = _rpc;
     if (rpc == null) {
       throw StateError('T3 Server nicht verbunden.');
     }
+    final generation = _targetGeneration;
+    final mode = runtimeMode;
+    final opened = await _openThread(rpc, generation, mode);
+    _requireCurrentTarget(rpc, generation, mode, target: opened.target);
+    return opened.threadId;
+  }
+
+  Future<({
+    String threadId,
+    ({String projectId, String providerInstanceId, String model}) target
+  })> _openThread(
+    _T3WsRpc rpc,
+    int generation,
+    String mode,
+  ) async {
+    _requireCurrentTarget(rpc, generation, mode);
     final cached = cachedThreadId;
     if (cached != null) {
+      final target = _launchSettings;
+      dynamic projection;
       try {
-        final projection = await rpc.request(
+        projection = await rpc.request(
           'orchestration.getThreadProjection',
           {'threadId': cached},
         );
-        final thread = projection is Map ? projection['thread'] : null;
-        final threadProject =
-            thread is Map ? thread['projectId']?.toString() : null;
-        final configured = projectId;
-        // Reuse only a thread from the configured project.
-        final recordedMode = _hive.getSetting<String>(
-          AppConstants.keyT3ThreadRuntimeMode,
-        );
-        final actualMode = thread is Map
-            ? thread['runtimeMode']?.toString() ?? recordedMode
-            : recordedMode;
-        if ((configured.isEmpty || threadProject == configured) &&
-            actualMode == runtimeMode) {
-          _applyProjection(cached, projection);
-          return cached;
-        }
       } catch (_) {
-        // Cached thread is gone; launch a new one below.
+        // Cached thread is gone; launch a new one below only if this
+        // connection and permission scope are still current.
+      }
+      _requireCurrentTarget(rpc, generation, mode, target: target);
+      final thread = projection is Map ? projection['thread'] : null;
+      final threadProject =
+          thread is Map ? thread['projectId']?.toString() : null;
+      final configured = target.projectId;
+      final recordedMode =
+          _hive.getSetting<String>(AppConstants.keyT3ThreadRuntimeMode);
+      final actualMode = thread is Map
+          ? thread['runtimeMode']?.toString() ?? recordedMode
+          : recordedMode;
+      // Do not infer the scope of a legacy cached thread or a missing project.
+      if (thread is Map &&
+          configured.isNotEmpty &&
+          threadProject == configured &&
+          actualMode == mode) {
+        _applyProjection(cached, projection);
+        return (threadId: cached, target: target);
       }
     }
     final target = await _resolveLaunchTarget();
+    _requireCurrentTarget(rpc, generation, mode, target: target);
     final result = await rpc.request(
       'orchestration.launchThread',
-      _launchPayload(target),
+      _launchPayload(target, mode),
     );
+    _requireCurrentTarget(rpc, generation, mode, target: target);
     final threadId =
         (result is Map ? result['threadId']?.toString() : null) ?? '';
-    if (threadId.isNotEmpty) {
-      await _hive.settingsBox.putAll({
-        AppConstants.keyT3ThreadId: threadId,
-        AppConstants.keyT3ThreadRuntimeMode: runtimeMode,
-        AppConstants.keyT3Sequence: 0,
-      });
-    }
-    return threadId;
+    if (threadId.isEmpty) throw StateError('T3 server returned no thread ID.');
+    await _hive.settingsBox.putAll({
+      AppConstants.keyT3ThreadId: threadId,
+      AppConstants.keyT3ThreadRuntimeMode: mode,
+      AppConstants.keyT3Sequence: 0,
+    });
+    _requireCurrentTarget(rpc, generation, mode, target: target);
+    return (threadId: threadId, target: target);
   }
 
   /// Fills missing launch settings from the server and persists what it finds.
@@ -1042,6 +1119,7 @@ class T3AgentService extends GetxService {
 
   Map<String, dynamic> _launchPayload(
     ({String projectId, String providerInstanceId, String model}) target,
+    String mode,
   ) =>
       {
         'commandId': 'free-localai-${DateTime.now().microsecondsSinceEpoch}',
@@ -1051,7 +1129,7 @@ class T3AgentService extends GetxService {
           'instanceId': target.providerInstanceId,
           'model': target.model,
         },
-        'runtimeMode': runtimeMode,
+        'runtimeMode': mode,
         'interactionMode': 'default',
         'workspaceStrategy': {'type': 'root'},
       };
@@ -1117,17 +1195,28 @@ class T3AgentService extends GetxService {
   /// final assistant text. Tokens arrive via [onToken].
   Future<String> sendMessage(
       {required String text, void Function(String token)? onToken}) async {
+    final generation = _targetGeneration;
+    final mode = runtimeMode;
+    if (_savingSettings) throw StateError('T3 settings are being saved.');
     await connect();
-    final threadId = await openThread();
+    final rpc = _rpc;
+    if (rpc == null) throw StateError('T3 Server nicht verbunden.');
+    _requireCurrentTarget(rpc, generation, mode);
+    final opened = await _openThread(rpc, generation, mode);
+    final threadId = opened.threadId;
+    final launchTarget = opened.target;
+    _requireCurrentTarget(rpc, generation, mode, target: launchTarget);
     final session = _subscribeSession(
         threadId: threadId, afterSequence: cachedSequence, onToken: onToken);
     try {
       await session.subscribed;
-      final rpc = _rpc;
-      if (rpc == null) throw StateError('T3 Server nicht verbunden.');
+      _requireCurrentTarget(rpc, generation, mode, target: launchTarget);
       await rpc.request('orchestration.dispatchCommand',
           _dispatchPayload(threadId: threadId, text: text));
-      return await session.done.future;
+      _requireCurrentTarget(rpc, generation, mode, target: launchTarget);
+      final reply = await session.done.future;
+      _requireCurrentTarget(rpc, generation, mode, target: launchTarget);
+      return reply;
     } catch (e) {
       session.fail(e);
       rethrow;
