@@ -168,6 +168,10 @@ class MeshChatTarget {
     this.systemMode = false,
   });
 
+  /// A peer can offer both a GGUF and its own system model. A failed
+  /// attempt in one mode must not consume the other mode's attempt.
+  String get attemptKey => '${systemMode ? 'system' : 'gguf'}|$endpoint';
+
   @override
   String toString() =>
       '$nodeId@$endpoint (${systemMode ? 'system' : 'gguf'}:${modelName ?? 'any'})';
@@ -423,7 +427,7 @@ class MeshLogic {
       if (n.id == selfId || !n.online) continue;
       final endpoint = (n.controlEndpoint ?? '').trim();
       if (endpoint.isEmpty) continue;
-      if (!seen.add(endpoint) || excludeEndpoints.contains(endpoint)) continue;
+      if (excludeEndpoints.contains(endpoint)) continue;
       if (requireModel) {
         final hosts = systemMode
             ? (wanted == null
@@ -433,6 +437,7 @@ class MeshLogic {
                 (wanted == null || n.modelName == wanted);
         if (!hosts) continue;
       }
+      if (!seen.add(endpoint)) continue;
       out.add(MeshChatTarget(
         nodeId: n.id,
         endpoint: endpoint,
@@ -444,6 +449,34 @@ class MeshLogic {
       ));
     }
     return out;
+  }
+
+  /// Automatic chat fallback: best loaded model first, another device with
+  /// the same model, other loaded models and then platform system models.
+  /// Deduplication is by endpoint AND model kind, not endpoint alone.
+  static List<MeshChatTarget> automaticChatTargets({
+    required List<MeshNodeInfo> nodes,
+    required String selfId,
+    String? preferredNodeId,
+    String? preferredModelName,
+    String? preferredSystemNodeId,
+  }) {
+    final ordered = [
+      if (preferredModelName != null)
+        ...chatTargets(
+          nodes: nodes, selfId: selfId, preferredNodeId: preferredNodeId,
+          modelName: preferredModelName,
+        ),
+      ...chatTargets(
+        nodes: nodes, selfId: selfId, preferredNodeId: preferredNodeId,
+      ),
+      ...chatTargets(
+        nodes: nodes, selfId: selfId, preferredNodeId: preferredSystemNodeId,
+        systemMode: true,
+      ),
+    ];
+    final seen = <String>{};
+    return [for (final target in ordered) if (seen.add(target.attemptKey)) target];
   }
 
   /// Devices an image generation request may go to, best first: the device
@@ -469,9 +502,10 @@ class MeshLogic {
       if (n.id == selfId || !n.online) continue;
       final endpoint = (n.controlEndpoint ?? '').trim();
       if (endpoint.isEmpty) continue;
-      if (!seen.add(endpoint) || excludeEndpoints.contains(endpoint)) continue;
+      if (excludeEndpoints.contains(endpoint)) continue;
       if (!n.imageModelLoaded) continue;
       if (wanted != null && n.imageModelName != wanted) continue;
+      if (!seen.add(endpoint)) continue;
       out.add(MeshChatTarget(
         nodeId: n.id,
         endpoint: endpoint,

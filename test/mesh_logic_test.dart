@@ -468,6 +468,36 @@ void main() {
           reason: 'a null model name resolves to the offered system model');
     });
 
+    test('a stale alias cannot shadow a matching model on the same endpoint', () {
+      final targets = MeshLogic.chatTargets(
+        nodes: [
+          node('stale', modelLoaded: true, modelName: 'other.gguf',
+            controlEndpoint: '10.0.0.1:1'),
+          node('live', modelLoaded: true, modelName: 'm.gguf',
+            controlEndpoint: '10.0.0.1:1'),
+        ],
+        selfId: 'me',
+        preferredNodeId: 'stale',
+        modelName: 'm.gguf',
+      );
+      expect(targets.single.nodeId, 'live');
+    });
+
+    test('automatic routing allows system fallback on the same endpoint', () {
+      final targets = MeshLogic.automaticChatTargets(
+        nodes: [
+          node('phone', modelLoaded: true, modelName: 'm.gguf',
+            systemModels: ['Gemini Nano'], controlEndpoint: '10.0.0.1:1'),
+        ],
+        selfId: 'me',
+        preferredNodeId: 'phone',
+        preferredModelName: 'm.gguf',
+        preferredSystemNodeId: 'phone',
+      );
+      expect(targets.map((t) => t.systemMode), [false, true]);
+      expect(targets.map((t) => t.attemptKey).toSet(), hasLength(2));
+    });
+
     test('a null model name accepts any loaded model', () {
       final nodes = [
         node('a', controlEndpoint: '10.0.0.1:1'),

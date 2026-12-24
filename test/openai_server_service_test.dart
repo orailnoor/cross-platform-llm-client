@@ -81,6 +81,48 @@ void main() {
     );
   });
 
+  test('LAN listener never becomes unauthenticated when clearing its key',
+      () async {
+    await server.start(port: port, allowNetwork: true, apiKey: 'first');
+    server.updateApiKey(null);
+    expect((await send('GET', '/v1/models')).statusCode, 401);
+    server.updateApiKey('  ');
+    expect((await send('GET', '/v1/models')).statusCode, 401);
+    await server.stop();
+    await server.start(port: port); // loopback is allowed to be keyless
+    final res = await send('GET', '/v1/unknown');
+    expect(res.statusCode, 404);
+  });
+
+  test('malformed JSON and invalid API parameter types return 400', () async {
+    await server.start(port: port);
+    for (final body in ['{', '[]', '{"model":7}', '{"stream":"yes"}']) {
+      final res = await send('POST', '/v1/chat/completions',
+          headers: {'Content-Type': 'application/json'}, body: body);
+      expect(res.statusCode, HttpStatus.badRequest, reason: body);
+    }
+  });
+
+  test('rejects oversized declared request bodies before reading them', () async {
+    await server.start(port: port);
+    final socket = await Socket.connect(InternetAddress.loopbackIPv4, port);
+    try {
+      socket.write('POST /v1/chat/completions HTTP/1.1\r\n'
+          'Host: localhost\r\nContent-Type: application/json\r\n'
+          'Content-Length: ${OpenAiServerService.maxBodyBytes + 1}\r\n'
+          'Connection: close\r\n\r\n');
+      await socket.flush();
+      final reply = await socket
+          .cast<List<int>>()
+          .transform(utf8.decoder)
+          .first
+          .timeout(const Duration(seconds: 3));
+      expect(reply, contains('413'));
+    } finally {
+      socket.destroy();
+    }
+  });
+
   test('rejects POST bodies that are not JSON', () async {
     await server.start(port: port);
     final res = await send('POST', '/v1/chat/completions',
@@ -142,6 +184,83 @@ void main() {
     });
 
     tearDown(Get.reset);
+
+    Future<(int, String)> post(String path, Map<String, dynamic> body) async {
+      final req = await client.openUrl(
+          'POST', Uri.parse('http://127.0.0.1:$port$path'));
+      req.headers.contentType = ContentType.json;
+      req.write(jsonEncode(body));
+      final res = await req.close();
+      return (res.statusCode, await res.transform(utf8.decoder).join()
+          .timeout(const Duration(seconds: 5)));
+    }
+
+    test('invalid max tokens and a non-user final message return 400', () async {
+      final (badTokens, _) = await post('/v1/chat/completions', {
+        'messages': [{'role': 'user', 'content': 'hi'}],
+        'max_tokens': 1.5,
+      });
+      expect(badTokens, 400);
+      final (badRole, _) = await post('/v1/chat/completions', {
+        'messages': [{'role': 'assistant', 'content': 'hi'}],
+      });
+      expect(badRole, 400);
+    });
+
+    test('developer role is accepted as a system instruction', () async {
+      final (status, _) = await post('/v1/chat/completions', {
+        'messages': [
+          {'role': 'developer', 'content': 'Be brief'},
+          {'role': 'user', 'content': 'hi'},
+        ],
+      });
+      expect(status, 200);
+      expect(fake.lastSystemPrompt, 'Be brief');
+    });
+
+    test('local ERROR results become failures for both endpoints', () async {
+      fake.tokensToEmit = 0;
+      fake.resultOverride = 'ERROR: engine failed';
+      for (final (path, body) in [
+        ('/v1/chat/completions', {'messages': [{'role': 'user', 'content': 'hi'}]}),
+        ('/v1/completions', {'prompt': 'hi'}),
+      ]) {
+        final (status, response) = await post(path, body);
+        expect(status, 503);
+        expect(response, contains('engine failed'));
+      }
+    });
+
+    test('chat SSE sends assistant role, finish_reason, then DONE', () async {
+      final (status, response) = await post('/v1/chat/completions', {
+        'messages': [{'role': 'user', 'content': 'hi'}],
+        'stream': true,
+      });
+      expect(status, 200);
+      final events = response.split('\n')
+          .where((line) => line.startsWith('data: {'))
+          .map((line) => jsonDecode(line.substring(6)) as Map)
+          .toList();
+      expect(events.first['choices'][0]['delta']['role'], 'assistant');
+      expect(events.last['choices'][0]['finish_reason'], 'stop');
+      expect(response.trimRight(), endsWith('data: [DONE]'));
+      expect(events.map((e) => e['id']).toSet(), hasLength(1));
+    });
+
+    test('streaming failures close socket without a successful DONE', () async {
+      fake.tokensToEmit = 0;
+      fake.throwError = StateError('engine failed');
+      final (status, response) = await post('/v1/chat/completions', {
+        'messages': [{'role': 'user', 'content': 'hi'}],
+        'stream': true,
+      });
+      expect(status, 200); // SSE headers have already been sent
+      expect(response, contains('model_error'));
+      expect(response, isNot(contains('[DONE]')));
+      fake.throwError = null;
+      final (next, _) = await post('/v1/completions', {'prompt': 'retry'});
+      expect(next, 200, reason: 'generation lease released after failure');
+    });
 
     test('passes max_tokens through to the model', () async {
       final res = await send('POST', '/v1/chat/completions',
@@ -277,6 +396,24 @@ void main() {
       Get.reset();
     });
 
+    test('capabilities include text and streaming for a system-only device',
+        () async {
+      final body = jsonDecode(await getBody('/v1/server/capabilities')) as Map;
+      expect(body['capabilities']['text'], isTrue);
+      expect(body['capabilities']['streaming'], isTrue);
+    });
+
+    test('system model honors OpenAI stop sequences', () async {
+      mockChannel(available: true, reply: 'answer STOP omitted');
+      final (status, body) = await postChat(jsonEncode({
+        'model': 'gemini-nano',
+        'messages': [{'role': 'user', 'content': 'hi'}],
+        'stop': 'STOP',
+      }));
+      expect(status, 200);
+      expect(jsonDecode(body)['choices'][0]['message']['content'], 'answer ');
+    });
+
     test('lists the system model in /v1/models', () async {
       final body = jsonDecode(await getBody('/v1/models')) as Map;
       final ids = [for (final m in body['data'] as List) (m as Map)['id']];
@@ -376,6 +513,29 @@ void main() {
       expect(ids, contains('mesh:system:Gemini Nano'));
     });
 
+    test('mesh SSE emits final tail and honors stop sequences', () async {
+      final req = await client.openUrl(
+          'POST', Uri.parse('http://127.0.0.1:$port/v1/chat/completions'));
+      req.headers.contentType = ContentType.json;
+      req.write(jsonEncode({
+        'model': 'mesh:system:Gemini Nano',
+        'messages': [{'role': 'user', 'content': 'Hallo'}],
+        'stream': true,
+        'stop': 'answer',
+      }));
+      final res = await req.close();
+      final response = await res.transform(utf8.decoder).join()
+          .timeout(const Duration(seconds: 5));
+      expect(res.statusCode, 200);
+      final content = response.split('\n')
+          .where((line) => line.startsWith('data: {'))
+          .map((line) => jsonDecode(line.substring(6)) as Map)
+          .map((event) => event['choices'][0]['delta']['content'] ?? '')
+          .join();
+      expect(content, 'remote ');
+      expect(response.trimRight(), endsWith('data: [DONE]'));
+    });
+
     test('routes a mesh:system id to the host in system mode', () async {
       final res = await send('POST', '/v1/chat/completions',
           headers: json,
@@ -467,6 +627,9 @@ class FakeInference extends GetxService implements InferenceService {
   final loadedModelRuntime = 'litert'.obs;
 
   int? lastMaxTokens;
+  String? lastSystemPrompt;
+  String? resultOverride;
+  Object? throwError;
   List<String> lastStop = const [];
   int stops = 0;
   Duration tokenInterval = const Duration(milliseconds: 20);
@@ -489,6 +652,7 @@ class FakeInference extends GetxService implements InferenceService {
     void Function(String token)? onToken,
   }) async {
     lastMaxTokens = maxTokens;
+    lastSystemPrompt = systemPrompt;
     lastStop = stopSequences;
     isGenerating.value = true;
     generationSource.value = source;
@@ -502,7 +666,8 @@ class FakeInference extends GetxService implements InferenceService {
     }
     isGenerating.value = false;
     generationSource.value = '';
-    return out.toString();
+    if (throwError != null) throw throwError!;
+    return resultOverride ?? out.toString();
   }
 
   @override

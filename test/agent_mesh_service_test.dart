@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -48,8 +49,7 @@ void main() {
     mesh = AgentMeshService(sshConnector: (host) async => fake);
     Get.put(mesh);
     await mesh.addHost(
-      host:
-          AgentMeshHost(id: 'host-1', host: 'vm.lan', port: 22, user: 'root'),
+      host: AgentMeshHost(id: 'host-1', host: 'vm.lan', port: 22, user: 'root'),
     );
     await mesh.connect('host-1');
   });
@@ -138,5 +138,122 @@ void main() {
     expect(mesh2.hosts, hasLength(1));
     expect(mesh2.hosts.first.id, 'host-1');
     expect(mesh2.hosts.first.host, 'vm.lan');
+  });
+  test(
+    'changing selected host closes the old SSH client and clears its agent',
+    () async {
+      await mesh.setActiveAgent('brain');
+      await mesh.addHost(
+        host: AgentMeshHost(
+          id: 'host-2',
+          host: 'other.lan',
+          port: 22,
+          user: 'user',
+        ),
+      );
+      final before = fake.closeCount;
+      await mesh.setCurrentHost('host-2');
+      expect(mesh.currentHostId.value, 'host-2');
+      expect(mesh.activeAgentName.value, isNull);
+      expect(mesh.isConnected.value, isFalse);
+      expect(fake.closeCount, before + 1);
+      await expectLater(mesh.send('brain', 'wrong host'), throwsStateError);
+      expect(fake.commands, isEmpty);
+    },
+  );
+
+  test(
+    'removing the connected host disconnects and clears selection',
+    () async {
+      await mesh.setActiveAgent('brain');
+      final before = fake.closeCount;
+      await mesh.removeHost('host-1');
+      expect(mesh.currentHostId.value, isNull);
+      expect(mesh.activeAgentName.value, isNull);
+      expect(mesh.isConnected.value, isFalse);
+      expect(fake.closeCount, before + 1);
+      await expectLater(mesh.capture('brain'), throwsStateError);
+    },
+  );
+
+  test(
+    'editing the connected host invalidates its old SSH connection',
+    () async {
+      await mesh.addHost(
+        host: AgentMeshHost(
+          id: 'host-1',
+          host: 'new-host.lan',
+          port: 22,
+          user: 'root',
+        ),
+      );
+      expect(mesh.currentHost?.host, 'new-host.lan');
+      expect(mesh.isConnected.value, isFalse);
+      await expectLater(mesh.send('brain', 'wrong host'), throwsStateError);
+    },
+  );
+
+  test(
+    'late connection cannot override a newer selected and connected host',
+    () async {
+      await mesh.addHost(
+        host: AgentMeshHost(
+          id: 'host-2',
+          host: 'other.lan',
+          port: 22,
+          user: 'user',
+        ),
+      );
+      final started = Completer<void>();
+      final first = Completer<AgentMeshClient>();
+      final old = FakeAgentMeshClient();
+      final newer = FakeAgentMeshClient();
+      final service = AgentMeshService(
+        sshConnector: (host) {
+          if (host.id == 'host-1') {
+            started.complete();
+            return first.future;
+          }
+          return Future.value(newer);
+        },
+      );
+      final one = service.connect('host-1');
+      await started.future;
+      await service.connect('host-2');
+      first.complete(old);
+      await one;
+      expect(old.closeCount, 1);
+      expect(service.currentHostId.value, 'host-2');
+      expect(service.isConnected.value, isTrue);
+      await service.send('brain', 'right host');
+      expect(newer.commands, hasLength(1));
+      expect(old.commands, isEmpty);
+      await service.disconnect();
+    },
+  );
+
+  test('disconnect while connecting closes a late SSH client', () async {
+    final started = Completer<void>();
+    final pending = Completer<AgentMeshClient>();
+    final lateClient = FakeAgentMeshClient();
+    final service = AgentMeshService(
+      sshConnector: (_) {
+        started.complete();
+        return pending.future;
+      },
+    );
+    final connection = service.connect('host-1');
+    await started.future;
+    await service.disconnect();
+    pending.complete(lateClient);
+    await connection;
+    expect(lateClient.closeCount, 1);
+    expect(service.isConnected.value, isFalse);
+    expect(service.status.value, 'disconnected');
+  });
+
+  test('empty agent input retains its explicit shell argument', () async {
+    await mesh.send('brain', '');
+    expect(fake.commands.single, "agentctl send 'brain' ''");
   });
 }

@@ -25,7 +25,15 @@ class _SshAgentMeshClient implements AgentMeshClient {
   @override
   Future<String> run(String command) async {
     final result = await _client.runWithResult(command);
-    return utf8.decode(result.output, allowMalformed: true).trim();
+    if ((result.exitCode != null && result.exitCode != 0) ||
+        result.exitSignal != null) {
+      // Do not mistake SSH stderr for successful agent output. Leave the
+      // command itself (which may contain private prompts) out of the error.
+      throw StateError(
+        'Remote agent command failed (exit code ${result.exitCode ?? 'unknown'}).',
+      );
+    }
+    return utf8.decode(result.stdout, allowMalformed: true).trim();
   }
 
   @override
@@ -46,14 +54,25 @@ class AgentMeshService extends GetxService {
     : _sshConnector = sshConnector ?? AgentMeshService.defaultSshConnector;
 
   static Future<AgentMeshClient> defaultSshConnector(AgentMeshHost host) async {
-    final socket = await SSHSocket.connect(host.host, host.port);
+    const timeout = Duration(seconds: 15);
+    final socket = await SSHSocket.connect(
+      host.host,
+      host.port,
+      timeout: timeout,
+    );
     final client = SSHClient(
       socket,
       username: host.user,
       onPasswordRequest: () => host.password,
     );
-    await client.authenticated;
-    return _SshAgentMeshClient(client);
+    try {
+      await client.authenticated.timeout(timeout);
+      return _SshAgentMeshClient(client);
+    } catch (_) {
+      // An authentication timeout/failure must not leave the socket alive.
+      socket.destroy();
+      rethrow;
+    }
   }
 
   final HiveService _hive = Get.find<HiveService>();
@@ -62,6 +81,8 @@ class AgentMeshService extends GetxService {
   final _uuid = const Uuid();
 
   AgentMeshClient? _client;
+  String? _connectedHostId;
+  int _connectionEpoch = 0;
 
   final isConnected = false.obs; // 'connecting' | 'connected' | ...
   final status = 'disconnected'.obs;
@@ -90,11 +111,15 @@ class AgentMeshService extends GetxService {
     final current = _hive.getSetting<String>(
       AppConstants.keyAgentMeshCurrentHost,
     );
-    if (current != null && current.isNotEmpty) currentHostId.value = current;
+    if (current != null && _hostById(current) != null) {
+      currentHostId.value = current;
+    }
     final active = _hive.getSetting<String>(
       AppConstants.keyAgentMeshActiveAgent,
     );
-    if (active != null && active.isNotEmpty) activeAgentName.value = active;
+    if (currentHostId.value != null && active != null && active.isNotEmpty) {
+      activeAgentName.value = active;
+    }
   }
 
   Future<void> addHost({required AgentMeshHost host}) async {
@@ -105,27 +130,54 @@ class AgentMeshService extends GetxService {
       port: host.port,
       user: host.user,
       password: host.password,
+      createdAt: host.createdAt,
     );
-    _hive.agentMeshHostsBox.put(id, entry.toMap());
+    final old = _hostById(id);
+    if (currentHostId.value == id &&
+        old != null &&
+        (old.host != entry.host ||
+            old.port != entry.port ||
+            old.user != entry.user ||
+            old.password != entry.password)) {
+      // Editing connection details invalidates the old connection.
+      await disconnect();
+      await setActiveAgent(null);
+    }
+    await _hive.agentMeshHostsBox.put(id, entry.toMap());
     if (currentHostId.value == null) {
       await setCurrentHost(id);
     }
   }
 
   Future<void> removeHost(String id) async {
-    await _hive.agentMeshHostsBox.delete(id);
     if (currentHostId.value == id) {
       await setCurrentHost(null);
     }
+    await _hive.agentMeshHostsBox.delete(id);
   }
 
   Future<void> setCurrentHost(String? id) async {
     final normalized = id == null || id.trim().isEmpty ? null : id.trim();
-    currentHostId.value = normalized;
-    await _hive.setSetting(
-      AppConstants.keyAgentMeshCurrentHost,
-      normalized ?? '',
-    );
+    if (normalized != null && _hostById(normalized) == null) {
+      throw StateError('Agent Mesh: Unknown host: $normalized');
+    }
+    if (normalized == currentHostId.value) return;
+    // Disconnect synchronously before publishing a different selection.
+    final closing = disconnect();
+    await _selectHost(normalized);
+    await closing;
+  }
+
+  /// Updates the selected host without modifying the connection epoch.
+  /// A session name belongs to one host; never carry it to another one.
+  Future<void> _selectHost(String? id) async {
+    final changed = currentHostId.value != id;
+    currentHostId.value = id;
+    if (changed) activeAgentName.value = null;
+    await Future.wait([
+      _hive.setSetting(AppConstants.keyAgentMeshCurrentHost, id ?? ''),
+      if (changed) _hive.setSetting(AppConstants.keyAgentMeshActiveAgent, ''),
+    ]);
   }
 
   Future<void> setActiveAgent(String? name) async {
@@ -140,43 +192,57 @@ class AgentMeshService extends GetxService {
   // ─── Connect / disconnect ──────────────────────────
 
   Future<void> connect(String hostId) async {
-    final host = _hostById(hostId);
+    final id = hostId.trim();
+    final host = _hostById(id);
     if (host == null) {
       throw StateError('Agent Mesh: Unknown host: $hostId');
     }
-    await setCurrentHost(hostId);
+    final epoch = ++_connectionEpoch;
     final oldClient = _client;
     _client = null;
+    _connectedHostId = null;
     isConnected.value = false;
     status.value = 'connecting';
-    if (oldClient != null) {
-      try {
-        await oldClient.close();
-      } catch (_) {}
-    }
     try {
+      await Future.wait([_selectHost(id), _closeClient(oldClient)]);
+      if (epoch != _connectionEpoch) return;
       final client = await _sshConnector(host);
+      if (epoch != _connectionEpoch) {
+        // A later connect/disconnect owns the service now. Never publish a
+        // stale SSH client or allow commands to reach the superseded host.
+        if (!identical(_client, client)) await _closeClient(client);
+        return;
+      }
       _client = client;
+      _connectedHostId = id;
       isConnected.value = true;
       status.value = 'connected';
     } catch (e) {
+      if (epoch != _connectionEpoch) return;
       _client = null;
+      _connectedHostId = null;
+      isConnected.value = false;
       status.value = 'error';
       _log.error('Agent Mesh connect failed', details: e);
       rethrow;
     }
   }
 
+  Future<void> _closeClient(AgentMeshClient? client) async {
+    if (client == null) return;
+    try {
+      await client.close().timeout(const Duration(seconds: 5));
+    } catch (_) {}
+  }
+
   Future<void> disconnect() async {
+    ++_connectionEpoch;
     final client = _client;
     _client = null;
+    _connectedHostId = null;
     isConnected.value = false;
     status.value = 'disconnected';
-    if (client != null) {
-      try {
-        await client.close();
-      } catch (_) {}
-    }
+    await _closeClient(client);
   }
 
   /// Reconnects to the current host, resuming it if it is configured.
@@ -186,14 +252,23 @@ class AgentMeshService extends GetxService {
       throw StateError('Agent Mesh: No host configured.');
     }
     for (var attempt = 0; attempt < 3; attempt++) {
+      final epoch = _connectionEpoch + 1;
       try {
         await connect(hostId);
         return;
-      } catch (e) {
+      } catch (_) {
+        if (epoch != _connectionEpoch) return;
         if (attempt == 2) rethrow;
         await Future.delayed(const Duration(seconds: 2));
+        if (epoch != _connectionEpoch || currentHostId.value != hostId) return;
       }
     }
+  }
+
+  @override
+  void onClose() {
+    unawaited(disconnect());
+    super.onClose();
   }
 
   AgentMeshHost? _hostById(String id) {
@@ -207,15 +282,21 @@ class AgentMeshService extends GetxService {
 
   Future<String> _run(String command) async {
     final client = _client;
-    if (client == null) {
-      throw StateError('Agent Mesh: Not connected.');
+    final epoch = _connectionEpoch;
+    if (client == null || _connectedHostId != currentHostId.value) {
+      throw StateError('Agent Mesh: Not connected to the selected host.');
     }
-    return client.run(command);
+    final result = await client.run(command);
+    if (epoch != _connectionEpoch || !identical(client, _client)) {
+      throw StateError('Agent Mesh: Connection changed during the command.');
+    }
+    return result;
   }
 
   /// Lists the tmux agents on the host as [AgentSession] entries
   /// (`agentctl list` output: one `<name>\t<status>` line per agent).
   Future<List<AgentSession>> list() async {
+    final hostId = _connectedHostId;
     final output = await _run('agentctl list');
     final sessions = <AgentSession>[];
     for (final raw in output.split('\n')) {
@@ -229,7 +310,7 @@ class AgentMeshService extends GetxService {
         AgentSession(
           id: name,
           name: name,
-          host: currentHostId.value ?? '',
+          host: hostId ?? '',
           status: status.isEmpty ? 'idle' : status,
         ),
       );
@@ -240,7 +321,7 @@ class AgentMeshService extends GetxService {
   /// Sends [text] to the agent [name] via `agentctl send`.
   Future<void> send(String name, String text) async {
     final encoded = base64Encode(utf8.encode(text));
-    await _run('agentctl send ${_shellQuote(name)} $encoded');
+    await _run('agentctl send ${_shellQuote(name)} ${_shellQuote(encoded)}');
   }
 
   /// Captures the current output of the agent [name] via `agentctl capture`.

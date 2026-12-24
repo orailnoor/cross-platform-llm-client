@@ -57,6 +57,7 @@ import 'hive_service.dart';
 import 'inference_service.dart';
 import 'node_background_service.dart';
 import 'local_image_service.dart';
+import 'mesh/mesh_chat_stream.dart';
 import 'mesh/mesh_discovery.dart';
 import 'mesh/mesh_logic.dart';
 import 'mesh/mesh_security.dart';
@@ -3022,6 +3023,11 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
       await _handleSystemChat(request, body);
       return;
     }
+    if (!Get.isRegistered<InferenceService>()) {
+      await _json(request, {'error': 'no inference on this device'},
+          status: HttpStatus.serviceUnavailable);
+      return;
+    }
     final inference = Get.find<InferenceService>();
     if (!inference.isModelLoaded.value) {
       await _json(request, {'error': 'no model loaded'},
@@ -3055,6 +3061,10 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
           },
     ];
     final prompt = (body['prompt'] ?? '').toString();
+    if (prompt.trim().isEmpty) {
+      await _json(request, {'error': 'prompt required'}, status: HttpStatus.badRequest);
+      return;
+    }
     final systemPrompt = body['systemPrompt']?.toString();
     final maxTokens = (body['maxTokens'] as num?)?.toInt();
 
@@ -3063,6 +3073,7 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
     request.response.headers.set(HttpHeaders.cacheControlHeader, 'no-cache');
     _busyServing.value = true;
     try {
+      final stopsBefore = inference.stopCount;
       final text = await inference.generate(
         prompt: prompt,
         systemPrompt: systemPrompt,
@@ -3077,8 +3088,12 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
         },
       );
       try {
-        request.response.add(utf8
-            .encode('${jsonEncode({'done': true, 'text': text})}\n'));
+        final result = inference.stopCount != stopsBefore
+            ? {'error': 'Generation was interrupted'}
+            : text.startsWith('ERROR:')
+                ? {'error': text.substring(6).trim()}
+                : {'done': true, 'text': text};
+        request.response.add(utf8.encode('${jsonEncode(result)}\n'));
         await request.response.close();
       } catch (_) {}
       _log('chat',
@@ -3104,6 +3119,16 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
       return;
     }
     final service = Get.find<SystemAiService>();
+    final wanted = MeshLogic.normalizeModelName(body['modelName']);
+    final loaded = MeshLogic.normalizeModelName(service.platformEngineName);
+    if (wanted != null && wanted != loaded) {
+      await _json(request, {
+        'error': 'system model not hosted here',
+        'requested': wanted,
+        'loaded': loaded,
+      }, status: HttpStatus.conflict);
+      return;
+    }
     var availability = service.availability.value;
     // A cached "unavailable" may be stale (the model was installed since):
     // ask the platform again before refusing. A cached "available" is trusted.
@@ -3595,18 +3620,7 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
   /// The control endpoint of the node currently hosting a model, or null.
   String? get chatTargetEndpoint {
     if (selfHostsModel) return null; // local generation is faster
-    final host = modelHost.value;
-    if (host != null && host.id != nodeId && host.online) {
-      final endpoint = host.controlEndpoint;
-      if (endpoint != null) return endpoint;
-    }
-    // A known model host without a control endpoint (e.g. an online remote
-    // node that has not reported one) must not hide the system model host.
-    final system = systemHost.value;
-    if (system != null && system.id != nodeId && system.online) {
-      return system.controlEndpoint;
-    }
-    return null;
+    return _autoChatTargets().firstOrNull?.endpoint;
   }
 
   /// The control endpoint of the node currently hosting an image model, or
@@ -3648,44 +3662,13 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
   /// every attempt, so failover follows the live node view: the current
   /// model host, other devices with the same model, any loaded model, and
   /// finally a peer's system model.
-  List<MeshChatTarget> _autoChatTargets() {
-    final out = <MeshChatTarget>[];
-    final seen = <String>{};
-    void add(MeshNodeInfo? n, {required bool systemMode, String? modelName}) {
-      if (n == null || n.id == nodeId || !n.online) return;
-      final endpoint = n.controlEndpoint;
-      if (endpoint == null || endpoint.isEmpty || !seen.add(endpoint)) return;
-      out.add(MeshChatTarget(
-        nodeId: n.id,
-        endpoint: endpoint,
-        modelName: modelName,
-        systemMode: systemMode,
-      ));
-    }
-
-    final host = modelHost.value;
-    add(host, systemMode: false, modelName: host?.modelName);
-    if (host?.modelName != null) {
-      for (final n in nodes) {
-        if (n.id == nodeId || !n.online || !n.modelLoaded) continue;
-        if (n.modelName != host!.modelName) continue;
-        add(n, systemMode: false, modelName: n.modelName);
-      }
-    }
-    for (final n in nodes) {
-      if (n.id == nodeId || !n.online || !n.modelLoaded) continue;
-      add(n, systemMode: false, modelName: n.modelName);
-    }
-    final system = systemHost.value;
-    if (system != null && system.systemModels.isNotEmpty) {
-      add(system, systemMode: true, modelName: system.systemModels.first);
-    }
-    for (final n in nodes) {
-      if (n.id == nodeId || !n.online || n.systemModels.isEmpty) continue;
-      add(n, systemMode: true, modelName: n.systemModels.first);
-    }
-    return out;
-  }
+  List<MeshChatTarget> _autoChatTargets() => MeshLogic.automaticChatTargets(
+    nodes: nodes,
+    selfId: nodeId,
+    preferredNodeId: modelHost.value?.id,
+    preferredModelName: modelHost.value?.modelName,
+    preferredSystemNodeId: systemHost.value?.id,
+  );
 
   /// Streams a prompt to one explicit node and model kind. Used when the user
   /// picked a model from another device in the model list. Other devices
@@ -3746,7 +3729,7 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
     while (true) {
       MeshChatTarget? target;
       for (final t in resolveTargets()) {
-        if (tried.add(t.endpoint)) {
+        if (tried.add(t.attemptKey)) {
           target = t;
           break;
         }
@@ -3754,29 +3737,19 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
       if (target == null) break;
       final buffer = StringBuffer();
       try {
-        await for (final chunk in _streamChat(
-          target: target,
-          prompt: prompt,
-          systemPrompt: systemPrompt,
-          history: conversationHistory,
-          maxTokens: maxTokens,
-        )) {
-          final decoded = _decodeChunk(chunk);
-          if (decoded == null) continue;
-          final token = decoded.token;
-          if (token != null) {
+        return await collectMeshChatStream(
+          _streamChat(
+            target: target,
+            prompt: prompt,
+            systemPrompt: systemPrompt,
+            history: conversationHistory,
+            maxTokens: maxTokens,
+          ),
+          onToken: (token) {
             buffer.write(token);
             onToken?.call(token);
-          } else if (decoded.error != null) {
-            throw Exception(decoded.error);
-          } else if (decoded.doneText != null) {
-            if (buffer.isEmpty) {
-              buffer.write(decoded.doneText!);
-              onToken?.call(decoded.doneText!);
-            }
-          }
-        }
-        return buffer.toString();
+          },
+        );
       } on _MeshChatError catch (e) {
         lastError = e;
         _log('chat',
@@ -3785,7 +3758,7 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
         // A host that is merely busy gets one more chance after a backoff.
         if (e.isBusy && busyRetries < 2) {
           busyRetries++;
-          tried.remove(target.endpoint);
+          tried.remove(target.attemptKey);
           await Future<void>.delayed(
               Duration(milliseconds: 400 * busyRetries));
         }
@@ -3821,7 +3794,7 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
       req.headers.contentType = ContentType.json;
       final payload = utf8.encode(jsonEncode({
         if (target.systemMode) 'mode': 'system',
-        if (!target.systemMode && target.modelName != null)
+        if (target.modelName != null)
           'modelName': target.modelName,
         'prompt': prompt,
         if (systemPrompt != null) 'systemPrompt': systemPrompt,
@@ -3833,32 +3806,18 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
       req.add(payload);
       final res = await req.close().timeout(const Duration(minutes: 10));
       if (res.statusCode != 200) {
-        final body = await res.transform(utf8.decoder).join();
+        final body = await res.transform(utf8.decoder).join().timeout(_probeTimeout);
         throw _MeshChatError(res.statusCode, body);
       }
-      await for (final chunk
-          in res.transform(utf8.decoder).transform(const LineSplitter())) {
+      await for (final chunk in res
+          .transform(utf8.decoder)
+          .transform(const LineSplitter())
+          .timeout(const Duration(minutes: 10))) {
         yield chunk;
       }
     } finally {
       client.close(force: true);
     }
-  }
-
-  _ChatChunk? _decodeChunk(String line) {
-    if (line.trim().isEmpty) return null;
-    try {
-      final map = jsonDecode(line);
-      if (map is! Map) return null;
-      final t = map['t'] as String?;
-      final err = map['error'] as String?;
-      final text = map['text'] as String?;
-      final done = map['done'] == true;
-      if (t != null) return _ChatChunk(token: t);
-      if (err != null) return _ChatChunk(error: err);
-      if (done) return _ChatChunk(doneText: text);
-    } catch (_) {}
-    return null;
   }
 
   // ── Image models from any node ────────────────────────────────────────
@@ -4127,13 +4086,6 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
   /// Network analysis for the UI: recent events, grouped.
   List<MeshNetEvent> recentEvents({int limit = 30}) =>
       netEvents.take(limit).toList();
-}
-
-class _ChatChunk {
-  final String? token;
-  final String? error;
-  final String? doneText;
-  const _ChatChunk({this.token, this.error, this.doneText});
 }
 
 /// One ndjson line from a mesh image host: a progress update or the final
