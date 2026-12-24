@@ -548,8 +548,9 @@ class T3AgentService extends GetxService {
     _reconnectAttempts++;
     _reconnectTimer = Timer(delay, () {
       _reconnectTimer = null;
-      if (_disposed || _stopping || !autoConnectEnabled || isConnected.value)
+      if (_disposed || _stopping || !autoConnectEnabled || isConnected.value) {
         return;
+      }
       unawaited(
         reconnect().catchError((Object e, StackTrace st) {
           _log.error('T3 Code reconnect failed', details: e);
@@ -617,7 +618,11 @@ class T3AgentService extends GetxService {
   /// (https → wss, ws/wss as given).
   @visibleForTesting
   static Uri wsUrlFor(String serverUrl, String ticket) {
-    final base = normalizeServerUrl(serverUrl);
+    final httpUrl = serverUrl.trim().replaceFirstMapped(
+      RegExp(r'^wss?://', caseSensitive: false),
+      (match) => match[0]!.toLowerCase() == 'wss://' ? 'https://' : 'http://',
+    );
+    final base = normalizeServerUrl(httpUrl);
     final parsed = Uri.parse(base);
     final scheme = switch (parsed.scheme.toLowerCase()) {
       'https' || 'wss' => 'wss',
