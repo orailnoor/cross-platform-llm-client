@@ -5,7 +5,9 @@ Nur Anbieter, deren API-Key gesetzt ist, werden eingetragen. Es gibt immer
 einen lokalen Eintrag (eigene KI-Anwendung über den Flint-Router), sodass
 JARVIS auch ganz ohne Cloud-Keys funktioniert.
 """
+import json
 import os
+import tempfile
 from pathlib import Path
 
 OUT = Path(os.environ.get("LITELLM_CONFIG", "/opt/jarvis/litellm/config.yaml"))
@@ -14,18 +16,19 @@ LOCAL_MODEL = os.environ.get("JARVIS_LOCAL_MODEL", "bonsai-27b")
 
 
 def env(k: str, d: str = "") -> str:
-    return os.environ.get(k, d)
+    return os.environ.get(k, "").strip() or d
 
 
 # Basismodelle: name -> (litellm model string, api_base|None, key env|None, extra)
 base: dict[str, tuple[str, str | None, str | None, dict]] = {
     "local-flint": (f"openai/{LOCAL_MODEL}", LOCAL_BASE, None, {"api_key": "local"}),
 }
-if env("GEMINI_API_KEY") or env("GOOGLE_API_KEY"):
-    base["gemini-flash"] = (f"gemini/{env('GEMINI_FAST_MODEL', 'gemini-2.5-flash')}", None, "GEMINI_API_KEY", {})
-    base["gemini-pro"] = (f"gemini/{env('GEMINI_PRO_MODEL', 'gemini-2.5-pro')}", None, "GEMINI_API_KEY", {})
+gemini_key_name = "GEMINI_API_KEY" if env("GEMINI_API_KEY") else "GOOGLE_API_KEY"
+if env(gemini_key_name):
+    base["gemini-flash"] = (f"gemini/{env('GEMINI_FAST_MODEL', 'gemini-2.5-flash')}", None, gemini_key_name, {})
+    base["gemini-pro"] = (f"gemini/{env('GEMINI_PRO_MODEL', 'gemini-2.5-pro')}", None, gemini_key_name, {})
 if env("OPENROUTER_API_KEY"):
-    base["openrouter-auto"] = (f"openrouter/{env('OPENROUTER_MODEL', 'google/gemini-2.5-flash')}", None, "OPENROUTER_API_KEY", {})
+    base["openrouter-auto"] = (f"openrouter/{env('OPENROUTER_MODEL', 'openrouter/free')}", None, "OPENROUTER_API_KEY", {})
 if env("NVIDIA_API_KEY"):
     base["nvidia-nim"] = (f"nvidia_nim/{env('NVIDIA_MODEL', 'meta/llama-3.3-70b-instruct')}", None, "NVIDIA_API_KEY", {})
 if env("GROQ_API_KEY"):
@@ -47,23 +50,27 @@ def first(*names: str) -> str:
     return "local-flint"
 
 
-# Alias -> zugrundeliegendes Modell (wird als eigener Eintrag dupliziert)
-aliases = {
-    "jarvis-local": "local-flint",
-    "jarvis-fast": first("gemini-flash", "groq-fast", "openrouter-auto", "nvidia-nim"),
-    "jarvis-main": first("gemini-pro", "gemini-flash", "openrouter-auto", "nvidia-nim", "groq-fast"),
-    "jarvis-smart": first("gemini-pro", "openrouter-auto", "nvidia-nim", "gemini-flash"),
+# Priorities for each class. Include every configured provider (including
+# providers that were previously exposed only as manual aliases).
+priorities = {
+    "jarvis-fast": ("gemini-flash", "groq-fast", "cerebras", "openrouter-auto",
+                    "nvidia-nim", "mistral", "together", "hf", "gemini-pro"),
+    "jarvis-main": ("gemini-pro", "gemini-flash", "openrouter-auto", "nvidia-nim",
+                    "groq-fast", "mistral", "cerebras", "together", "hf"),
+    "jarvis-smart": ("openrouter-auto", "nvidia-nim", "gemini-pro", "groq-fast",
+                     "gemini-flash", "mistral", "cerebras", "together", "hf"),
 }
+aliases = {"jarvis-local": "local-flint", **{name: first(*order)
+                                           for name, order in priorities.items()}}
 
+# Use concrete model names (not recursive aliases) for fallbacks. Each
+# configured model is attempted at most once, then the local model.
 fallbacks = []
-for alias in ("jarvis-fast", "jarvis-main", "jarvis-smart"):
-    chain = []
-    for a in ("jarvis-smart", "jarvis-main", "jarvis-fast", "jarvis-local"):
-        if a != alias and a not in chain and (a == "jarvis-local" or aliases[a] != "local-flint"):
-            chain.append(a)
-    # nur sinnvolle Fallbacks: nie auf ein schlechteres Cloud-Alias, immer lokal am Ende
-    if aliases[alias] != "local-flint":
-        fallbacks.append({alias: [x for x in ("jarvis-fast", "jarvis-local") if x != alias]})
+for alias, order in priorities.items():
+    selected = aliases[alias]
+    if selected != "local-flint":
+        chain = [name for name in order if name in base and name != selected]
+        fallbacks.append({alias: [*chain, "jarvis-local"]})
 
 entries: list[tuple[str, str, str | None, str | None, dict]] = []
 for name, (model, api_base, keyenv, extra) in base.items():
@@ -76,17 +83,17 @@ for alias, target in aliases.items():
 
 lines = ["model_list:"]
 for name, model, api_base, keyenv, extra in entries:
-    lines += ["  - model_name: " + name, "    litellm_params:", f"      model: \"{model}\""]
+    lines += ["  - model_name: " + name, "    litellm_params:", "      model: " + json.dumps(model)]
     if api_base:
-        lines.append(f"      api_base: \"{api_base}\"")
+        lines.append("      api_base: " + json.dumps(api_base))
     if keyenv:
         lines.append(f"      api_key: os.environ/{keyenv}")
     for k, v in extra.items():
-        lines.append(f"      {k}: \"{v}\"")
+        lines.append(f"      {k}: " + json.dumps(v))
 
 lines += ["", "router_settings:"]
 if fallbacks:
-    lines.append("  fallbacks: " + str(fallbacks).replace("'", '"'))
+    lines.append("  fallbacks: " + json.dumps(fallbacks))
 lines += [
     "  num_retries: 2",
     "  retry_after: 2",
@@ -104,5 +111,14 @@ if env("LITELLM_DATABASE_URL"):
     lines.append("  database_url: os.environ/LITELLM_DATABASE_URL")
 
 OUT.parent.mkdir(parents=True, exist_ok=True)
-OUT.write_text("\n".join(lines) + "\n")
+# Atomic replacement avoids leaving a partially written config after interruption.
+tmp = None
+try:
+    with tempfile.NamedTemporaryFile(mode="w", dir=OUT.parent, encoding="utf-8", delete=False) as f:
+        tmp = Path(f.name)
+        f.write("\n".join(lines) + "\n")
+    tmp.replace(OUT)
+finally:
+    if tmp and tmp.exists():
+        tmp.unlink()
 print(f"geschrieben: {OUT} ({len(entries)} Modelleinträge, {len(fallbacks)} Fallback-Ketten)")

@@ -12,25 +12,34 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import re
+import shlex
 from pathlib import Path
 from urllib.parse import quote
 
 import httpx
-from mcp.server.mcpserver import MCPServer
+from mcp.server.fastmcp import FastMCP
 
 BASE = os.environ.get("JARVIS_API", "http://127.0.0.1:7000")
 ENV_FILE = Path(os.environ.get("JARVIS_ENV_FILE", "/opt/jarvis/secrets/jarvis.env"))
 
-mcp = MCPServer("jarvis")
+mcp = FastMCP("jarvis")
 
 
 def _token() -> str:
-    pw = ""
-    if ENV_FILE.exists():
-        m = re.search(r"^JARVIS_WEB_PASSWORD=(.*)$", ENV_FILE.read_text(), re.M)
-        if m:
-            pw = m.group(1).strip()
+    pw = os.environ.get("JARVIS_WEB_PASSWORD", "")
+    if not pw and ENV_FILE.is_file():
+        for line in ENV_FILE.read_text().splitlines():
+            key, sep, value = line.partition("=")
+            if sep and key.strip() == "JARVIS_WEB_PASSWORD":
+                value = value.strip()
+                # Handle the quoted form used by systemd EnvironmentFile.
+                if value.startswith(("'", '"')):
+                    words = shlex.split(value)
+                    value = " ".join(words)
+                pw = value
+                break
+    if not pw.strip() or pw == "CHANGE-ME":
+        raise RuntimeError("JARVIS_WEB_PASSWORD muss konfiguriert werden")
     return hashlib.sha256(f"jarvis::{pw}".encode()).hexdigest()
 
 
@@ -51,7 +60,7 @@ def jarvis_status() -> str:
 @mcp.tool()
 def jarvis_memory_search(query: str = "", limit: int = 20) -> str:
     """Durchsucht das Langzeitgedächtnis (Volltext, FTS5). Leere Query = letzte Einträge."""
-    return json.dumps(_call("GET", f"/api/memory?q={quote(query)}&limit={limit}"),
+    return json.dumps(_call("GET", f"/api/memory?q={quote(query, safe='')}&limit={limit}"),
                       ensure_ascii=False)[:8000]
 
 
@@ -89,13 +98,13 @@ def jarvis_workers() -> str:
 @mcp.tool()
 def jarvis_worker_wake(name: str) -> str:
     """Sendet Wake-on-LAN an einen Worker (nur wenn MAC in JARVIS_WORKERS konfiguriert)."""
-    return json.dumps(_call("POST", f"/api/workers/{name}/wake"))
+    return json.dumps(_call("POST", f"/api/workers/{quote(name, safe='')}/wake"))
 
 
 @mcp.tool()
 def jarvis_worker_exec(name: str, command: str) -> str:
     """Führt einen Befehl per SSH auf einem Worker aus (Berechtigung: bestehender SSH-Key)."""
-    return json.dumps(_call("POST", f"/api/workers/{name}/exec", {"command": command}), ensure_ascii=False)[:8000]
+    return json.dumps(_call("POST", f"/api/workers/{quote(name, safe='')}/exec", {"command": command}), ensure_ascii=False)[:8000]
 
 
 @mcp.tool()
@@ -107,7 +116,7 @@ def jarvis_printer_status() -> str:
 @mcp.tool()
 def jarvis_ha_state(entity_id: str = "") -> str:
     """Home-Assistant-Entitäten lesen (leer = alle, sonst z. B. sensor.temperature)."""
-    q = f"?entity_id={quote(entity_id)}" if entity_id else ""
+    q = f"?entity_id={quote(entity_id, safe='')}" if entity_id else ""
     return json.dumps(_call("GET", f"/api/ha/state{q}"), ensure_ascii=False)[:10000]
 
 
