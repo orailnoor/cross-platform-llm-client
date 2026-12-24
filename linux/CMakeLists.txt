@@ -97,7 +97,17 @@ else()
   message(WARNING "Vulkan headers not found; building CPU-only Linux backend")
   set(GGML_VULKAN OFF CACHE BOOL "" FORCE)
 endif()
-set(GGML_NATIVE ON CACHE BOOL "" FORCE)
+# GitHub-hosted CI runners may have instructions that older user CPUs lack.
+# Keep local builds optimized for the current host, but use the same portable
+# Haswell+ (AVX2/FMA/F16C) baseline as the Windows distribution in CI/releases.
+if("$ENV{PLM_PORTABLE_BUILD}" STREQUAL "1")
+  set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
+  set(GGML_AVX2 ON CACHE BOOL "" FORCE)
+  set(GGML_FMA ON CACHE BOOL "" FORCE)
+  set(GGML_F16C ON CACHE BOOL "" FORCE)
+else()
+  set(GGML_NATIVE ON CACHE BOOL "" FORCE)
+endif()
 set(BUILD_SHARED_LIBS ON CACHE BOOL "" FORCE)
 add_subdirectory(${LLAMA_DIR} llama.cpp EXCLUDE_FROM_ALL)
 

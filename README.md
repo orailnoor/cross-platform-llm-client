@@ -202,6 +202,9 @@ Here is how you can install the app using AltStore and AltServer:
 
 ## Build Configuration
 
+For the five-platform GitHub Actions builds and release signing setup, see
+[Cross-platform builds and releases](docs/BUILD_AND_RELEASE.md).
+
 ### Prerequisites
 
 - Flutter SDK >=3.3.0
