@@ -19,12 +19,15 @@ five platform builds, and fails if an expected artifact is missing.
 
 ## Publishing a version
 
-The **Build and publish release** workflow only publishes version tags whose
-name begins with `v`. A tag push triggers it, or it can be dispatched manually
+The **Build and publish release** workflow publishes version tags using
+`v` + valid [SemVer](https://semver.org/) (for example `v1.0.19` or
+`v1.0.19-beta.1`). A tag push triggers it, or it can be dispatched manually
 with an *existing tag* as the input. All platforms are built from the same
 resolved commit; the tag is checked again before publication.
 
-Before creating a release, configure these repository GitHub Actions secrets
+### Stable release (for example `v1.0.19`)
+
+Before creating a stable release, configure these repository GitHub Actions secrets
 in **Settings → Secrets and variables → Actions**:
 
 | Secret | Value |
@@ -38,10 +41,32 @@ Use the same signing key as existing release installations; never commit the
 key or passwords. Keep a safe backup of that key. The release workflow fails
 with an actionable message if any signing secret is missing, rather than
 publishing an APK using a temporary debug key. Android packages are checked
-for signatures before upload. For local builds, continue to use
+for signatures before upload, and a debug certificate is rejected in stable
+mode. Stable Android assets retain their names `app-release.apk` and
+`app-release.aab`. For local builds, continue to use
 `android/key.properties` as described in the README.
 
-A successful release requires Android APK/AAB, iOS IPA, Linux tarball/AppImage,
+### Test prerelease (for example `v1.0.19-beta.1`)
+
+Only a valid SemVer prerelease identifier (the hyphen-delimited part) enables
+the explicit debug signing path. Build metadata alone, e.g. `v1.0.19+build.1`,
+is still a stable tag and requires the persistent signing key. Invalid tags
+fail before checkout.
+
+The prerelease builds a **debug APK** and a release-variant AAB signed with
+the temporary Android debug key. The Android assets are named
+`app-debug-signed-test.apk` and `app-debug-signed-test.aab`; no production
+signing secrets are read for them. The workflow verifies both debug signatures
+and publishes with GitHub's prerelease flag and a test-only warning. The
+prerelease does not replace the latest stable release.
+
+**Install only on an isolated test device or test profile.** A debug-signed
+package cannot upgrade any installed package signed with a different key,
+including a previous beta signed on another runner. Back up your chats/models
+before intentionally uninstalling an existing installation; a fresh installation
+does not preserve its app-private data. Do not upload debug packages to Play.
+
+A successful stable release or test prerelease requires Android APK/AAB, iOS IPA, Linux tarball/AppImage,
 Windows ZIP and macOS ZIP. The release job verifies all expected files before
 publishing. It does not publish to any app store and does not sign iOS or
 notarize macOS. Run the normal CI workflow first if you only need test builds.
