@@ -8,6 +8,7 @@ import '../core/constants.dart';
 import '../core/ui.dart';
 import '../services/app_log_service.dart';
 import '../services/hive_service.dart';
+import '../services/openai_compatible_endpoint.dart';
 import 'settings_controller.dart';
 
 class CloudProviderInfo {
@@ -107,7 +108,7 @@ class CloudModelController extends GetxController {
     CloudProviderInfo(
       id: 'custom',
       name: 'Custom API',
-      description: 'Manual OpenAI-compatible endpoint',
+      description: 'Local or remote OpenAI-compatible endpoint',
       icon: Icons.tune,
       supportsFetch: false,
     ),
@@ -121,6 +122,10 @@ class CloudModelController extends GetxController {
   final freeFirstByProvider = <String, bool>{}.obs;
   final modelTagsByProvider = <String, Map<String, List<String>>>{}.obs;
   final customProviderError = ''.obs;
+  final customDiscoveredModels = <String>[].obs;
+  final isDiscoveringCustomModels = false.obs;
+  int _customDiscoverySerial = 0;
+  bool _syncingCustomForm = false;
 
   final customNameController = TextEditingController();
   final customBaseUrlController = TextEditingController();
@@ -138,10 +143,15 @@ class CloudModelController extends GetxController {
       ensureDefaultModels(provider.id);
     }
     _syncCustomControllers();
+    customBaseUrlController.addListener(_customUrlChanged);
+    customApiKeyController.addListener(_invalidateCustomDiscovery);
   }
 
   @override
   void onClose() {
+    _customDiscoverySerial++;
+    customBaseUrlController.removeListener(_customUrlChanged);
+    customApiKeyController.removeListener(_invalidateCustomDiscovery);
     customNameController.dispose();
     customBaseUrlController.dispose();
     customApiKeyController.dispose();
@@ -191,15 +201,27 @@ class CloudModelController extends GetxController {
 
   bool isConfigured(String provider) {
     if (provider == 'custom') {
-      return _settings.customCloudBaseUrl.value.isNotEmpty &&
-          _settings.customCloudModel.value.isNotEmpty &&
-          _settings.customCloudKey.value.isNotEmpty;
+      return _hasValidCustomUrl &&
+          _settings.customCloudModel.value.trim().isNotEmpty;
     }
     return apiKeyFor(provider).isNotEmpty;
   }
 
+  bool get _hasValidCustomUrl {
+    try {
+      OpenAICompatibleEndpoint.parse(_settings.customCloudBaseUrl.value);
+      return true;
+    } on FormatException {
+      return false;
+    }
+  }
+
   String statusLabel(String provider) {
-    return isConfigured(provider) ? 'Connected' : 'Needs Key';
+    if (provider == 'custom') {
+      if (!_hasValidCustomUrl) return 'Needs Base URL';
+      return isConfigured(provider) ? 'Configured' : 'Needs Model';
+    }
+    return isConfigured(provider) ? 'Configured' : 'Needs Key';
   }
 
   List<String> filteredModelsFor(String provider) {
@@ -285,8 +307,7 @@ class CloudModelController extends GetxController {
 
   bool canSelectModel(String provider) {
     if (provider == 'custom') {
-      return _settings.customCloudBaseUrl.value.isNotEmpty &&
-          _settings.customCloudKey.value.isNotEmpty;
+      return _hasValidCustomUrl;
     }
     return apiKeyFor(provider).isNotEmpty;
   }
@@ -302,8 +323,11 @@ class CloudModelController extends GetxController {
     await _settings.setCloudModel(provider, normalized);
     await _settings.setInferenceMode('cloud');
     if (!showSnackbar) return;
-    showToast('Cloud Model Active', '$provider · $normalized',
-        tone: ToastTone.success);
+    showToast(
+      'Cloud Model Active',
+      '$provider · $normalized',
+      tone: ToastTone.success,
+    );
   }
 
   Future<void> saveCustomProvider() async {
@@ -315,7 +339,9 @@ class CloudModelController extends GetxController {
     customProviderError.value = '';
     await _settings.setCustomCloudConfig(
       name: customNameController.text,
-      baseUrl: customBaseUrlController.text,
+      baseUrl: OpenAICompatibleEndpoint.parse(customBaseUrlController.text)
+          .base
+          .toString(),
       apiKey: customApiKeyController.text,
       model: customModelController.text,
     );
@@ -350,20 +376,77 @@ class CloudModelController extends GetxController {
 
   String? validateCustomProvider() {
     final baseUrl = customBaseUrlController.text.trim();
-    final apiKey = customApiKeyController.text.trim();
     final model = customModelController.text.trim();
 
     if (baseUrl.isEmpty) return 'Base URL is required.';
-    final uri = Uri.tryParse(baseUrl);
-    if (uri == null ||
-        !uri.hasScheme ||
-        (uri.scheme != 'https' && uri.scheme != 'http') ||
-        uri.host.isEmpty) {
-      return 'Enter a valid OpenAI-compatible base URL.';
+    try {
+      OpenAICompatibleEndpoint.parse(baseUrl);
+    } on FormatException catch (error) {
+      return error.message;
     }
-    if (apiKey.isEmpty) return 'API key is required.';
     if (model.isEmpty) return 'Model ID is required.';
     return null;
+  }
+
+  // Discovery uses the unsaved form, never the active provider's credentials.
+  Future<void> discoverCustomModels() async {
+    final serial = ++_customDiscoverySerial;
+    customDiscoveredModels.clear();
+    customProviderError.value = '';
+    isDiscoveringCustomModels.value = true;
+    try {
+      final endpoint = OpenAICompatibleEndpoint.parse(
+        customBaseUrlController.text,
+      );
+      final models = await endpoint.discoverModels(
+        apiKey: customApiKeyController.text,
+      );
+      if (serial != _customDiscoverySerial) return;
+      customDiscoveredModels.assignAll(models);
+      if (models.isEmpty) {
+        customProviderError.value =
+            'No models returned. Enter a model ID manually.';
+      } else if (models.length == 1 &&
+          customModelController.text.trim().isEmpty) {
+        customModelController.text = models.single;
+      }
+    } catch (error) {
+      if (serial == _customDiscoverySerial) {
+        customProviderError.value =
+            'Unable to list models: $error. You can enter a model ID manually.';
+      }
+    } finally {
+      if (serial == _customDiscoverySerial) {
+        isDiscoveringCustomModels.value = false;
+      }
+    }
+  }
+
+  void _customUrlChanged() {
+    if (_syncingCustomForm) return;
+    _invalidateCustomDiscovery();
+    // Editing a saved origin must not silently send its key to a new host.
+    final previous = Uri.tryParse(_settings.customCloudBaseUrl.value);
+    final next = Uri.tryParse(customBaseUrlController.text.trim());
+    if (previous != null &&
+        next != null &&
+        previous.host.isNotEmpty &&
+        next.host.isNotEmpty &&
+        (previous.scheme != next.scheme ||
+            previous.host != next.host ||
+            previous.port != next.port) &&
+        customApiKeyController.text == _settings.customCloudKey.value) {
+      customApiKeyController.clear();
+      customModelController.clear();
+    }
+  }
+
+  void _invalidateCustomDiscovery() {
+    if (_syncingCustomForm) return;
+    _customDiscoverySerial++;
+    isDiscoveringCustomModels.value = false;
+    customDiscoveredModels.clear();
+    customProviderError.value = '';
   }
 
   Future<void> refreshModels(String provider) async {
@@ -397,7 +480,9 @@ class CloudModelController extends GetxController {
       fetchedAtByProvider[provider] = fetchedAt;
       await _hive.setSetting('$_cachePrefix$provider', ids);
       await _hive.setSetting(
-          '$_cacheTimePrefix$provider', fetchedAt.toIso8601String());
+        '$_cacheTimePrefix$provider',
+        fetchedAt.toIso8601String(),
+      );
     } catch (e) {
       errorByProvider[provider] = '$e';
       Get.find<AppLogService>().warning(
@@ -507,10 +592,16 @@ class CloudModelController extends GetxController {
   }
 
   void _syncCustomControllers() {
-    customNameController.text = _settings.customCloudName.value;
-    customBaseUrlController.text = _settings.customCloudBaseUrl.value;
-    customApiKeyController.text = _settings.customCloudKey.value;
-    customModelController.text = _settings.customCloudModel.value;
+    _syncingCustomForm = true;
+    try {
+      customNameController.text = _settings.customCloudName.value;
+      customBaseUrlController.text = _settings.customCloudBaseUrl.value;
+      customApiKeyController.text = _settings.customCloudKey.value;
+      customModelController.text = _settings.customCloudModel.value;
+    } finally {
+      _syncingCustomForm = false;
+      _invalidateCustomDiscovery();
+    }
   }
 
   String _shortBody(String body) {

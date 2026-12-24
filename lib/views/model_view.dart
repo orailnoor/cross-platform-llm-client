@@ -430,7 +430,12 @@ class ModelView extends GetView<ModelController> {
       final imageLoading = localImage.isLoadingModel.value &&
           (localImage.loadingModelName.value == model.filename ||
               localImage.loadingModelName.value == unzipped);
-      if (!textLoading && !imageLoading) return const SizedBox.shrink();
+      final modelController = Get.find<ModelController>();
+      final tarkhLoading = modelController.isLoadingTarkh.value &&
+          modelController.loadingTarkhModelName.value == model.filename;
+      if (!textLoading && !imageLoading && !tarkhLoading) {
+        return const SizedBox.shrink();
+      }
       final progress = textLoading ? inference.modelLoadProgress.value : 0.0;
 
       return Column(
@@ -790,7 +795,7 @@ class ModelView extends GetView<ModelController> {
                       isCustom ? Icons.tune_rounded : Icons.smart_toy_outlined,
                   title: isCustom ? 'Configure and select' : 'Select model',
                   subtitle: isCustom
-                      ? 'Set base URL, key, and model ID'
+                      ? 'Set base URL, optional key, and model ID'
                       : 'Search provider models or enter a model ID',
                   chevron: true,
                   onTap: () {
@@ -914,7 +919,7 @@ class ModelView extends GetView<ModelController> {
       context,
       title: 'Custom provider',
       subtitle:
-          'Use any OpenAI-compatible endpoint. Enter the base URL without /chat/completions.',
+          'Use an OpenAI-compatible local or remote endpoint. Discover models or enter an ID manually.',
       builder: (ctx) {
         final t = AppTokens.of(ctx);
         return Column(
@@ -939,11 +944,16 @@ class ModelView extends GetView<ModelController> {
                           borderRadius: BorderRadius.circular(12),
                           dropdownColor:
                               t.isDark ? const Color(0xFF2C2C2E) : Colors.white,
-                          icon: Icon(Icons.expand_more_rounded,
-                              color: t.muted, size: 20),
+                          icon: Icon(
+                            Icons.expand_more_rounded,
+                            color: t.muted,
+                            size: 20,
+                          ),
                           style: t.body,
-                          decoration:
-                              _sheetInput(ctx, hint: 'Choose a provider'),
+                          decoration: _sheetInput(
+                            ctx,
+                            hint: 'Choose a provider',
+                          ),
                           items: [
                             for (var i = 0; i < profiles.length; i++)
                               DropdownMenuItem(
@@ -1042,6 +1052,44 @@ class ModelView extends GetView<ModelController> {
                 decoration: _sheetInput(ctx, hint: 'e.g. llama-3.1-8b'),
               ),
             ),
+            const SizedBox(height: 10),
+            Obx(() {
+              final busy = cloud.isDiscoveringCustomModels.value;
+              final models = cloud.customDiscoveredModels.toList();
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  OutlinedButton.icon(
+                    onPressed: busy ? null : cloud.discoverCustomModels,
+                    icon: busy
+                        ? const SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.search_rounded),
+                    label: Text(
+                      busy ? 'Finding models…' : 'Discover server models',
+                    ),
+                  ),
+                  if (models.isNotEmpty)
+                    DropdownButton<String>(
+                      isExpanded: true,
+                      hint: Text('Choose from ${models.length} models'),
+                      items: [
+                        for (final model in models)
+                          DropdownMenuItem(
+                            value: model,
+                            child: Text(model, overflow: TextOverflow.ellipsis),
+                          ),
+                      ],
+                      onChanged: (id) {
+                        if (id != null) cloud.customModelController.text = id;
+                      },
+                    ),
+                ],
+              );
+            }),
             const SizedBox(height: 24),
             PrimaryButton(
               label: 'Save and select',
@@ -1055,15 +1103,17 @@ class ModelView extends GetView<ModelController> {
             ),
             const SizedBox(height: 8),
             Center(
-              child: Obx(() => _TextAction(
-                    label: cloud.customProfileIndex >= 0
-                        ? 'Remove selected provider'
-                        : 'Clear form',
-                    color: t.red,
-                    onTap: () async {
-                      await cloud.clearCustomProvider();
-                    },
-                  )),
+              child: Obx(
+                () => _TextAction(
+                  label: cloud.customProfileIndex >= 0
+                      ? 'Remove selected provider'
+                      : 'Clear form',
+                  color: t.red,
+                  onTap: () async {
+                    await cloud.clearCustomProvider();
+                  },
+                ),
+              ),
             ),
           ],
         );

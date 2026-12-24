@@ -1,17 +1,23 @@
 import 'dart:async';
 import 'dart:convert';
+
 import 'package:get/get.dart';
 import 'package:http/http.dart' as http;
+
 import '../core/constants.dart';
 import 'hive_service.dart';
 import 'app_log_service.dart';
+import 'openai_compatible_endpoint.dart';
 
 /// Cloud API service supporting native and OpenAI-compatible providers.
 class CloudService extends GetxService {
   final HiveService _hive = Get.find<HiveService>();
 
   String get _provider =>
-      _hive.getSetting(AppConstants.keyCloudProvider, defaultValue: 'openrouter') ??
+      _hive.getSetting(
+        AppConstants.keyCloudProvider,
+        defaultValue: 'openrouter',
+      ) ??
       'openrouter';
 
   String get _apiKey {
@@ -70,7 +76,12 @@ class CloudService extends GetxService {
     if (_provider == 'custom') {
       final baseUrl =
           _hive.getSetting(AppConstants.keyCustomCloudBaseUrl) ?? '';
-      return _apiKey.isNotEmpty && _model.isNotEmpty && baseUrl.isNotEmpty;
+      try {
+        OpenAICompatibleEndpoint.parse(baseUrl.toString());
+        return _model.trim().isNotEmpty;
+      } on FormatException {
+        return false;
+      }
     }
     return _apiKey.isNotEmpty;
   }
@@ -81,11 +92,15 @@ class CloudService extends GetxService {
   // endpoint) leaves the chat loading forever.
   static const _connectTimeout = Duration(seconds: 30);
   static const _responseTimeout = Duration(seconds: 120);
+
   /// Max gap between streamed chunks. Not const so tests can shorten it.
   static Duration streamIdleTimeout = const Duration(seconds: 60);
 
-  Future<http.Response> _post(Uri url,
-          {Map<String, String>? headers, Object? body}) =>
+  Future<http.Response> _post(
+    Uri url, {
+    Map<String, String>? headers,
+    Object? body,
+  }) =>
       http.post(url, headers: headers, body: body).timeout(_responseTimeout);
 
   /// Aborts the streaming response in progress, if any. Closing the client
@@ -107,7 +122,9 @@ class CloudService extends GetxService {
     void Function(String token)? onToken,
   }) async {
     if (!isConfigured) {
-      return 'ERROR: No API key configured for $_provider. Go to Settings.';
+      return _provider == 'custom'
+          ? 'ERROR: Configure a valid custom API base URL and model ID in Models.'
+          : 'ERROR: No API key configured for $_provider. Go to Settings.';
     }
 
     try {
@@ -127,29 +144,57 @@ class CloudService extends GetxService {
       switch (_provider) {
         case 'anthropic':
           return await _sendAnthropic(
-              messages, imageBase64, temperature, maxTokens);
+            messages,
+            imageBase64,
+            temperature,
+            maxTokens,
+          );
         case 'google':
           return await _sendGoogle(
-              messages, imageBase64, temperature, maxTokens);
+            messages,
+            imageBase64,
+            temperature,
+            maxTokens,
+          );
         case 'kimi':
           return await _sendKimi(messages, imageBase64, temperature, maxTokens);
         case 'stability':
           return await _sendStability(messages);
         case 'nvidia':
           return await _sendNvidia(
-              messages, imageBase64, temperature, maxTokens);
+            messages,
+            imageBase64,
+            temperature,
+            maxTokens,
+          );
         case 'openrouter':
           return await _sendOpenRouter(
-              messages, imageBase64, temperature, maxTokens);
+            messages,
+            imageBase64,
+            temperature,
+            maxTokens,
+          );
         case 'deepseek':
           return await _sendDeepSeek(
-              messages, imageBase64, temperature, maxTokens);
+            messages,
+            imageBase64,
+            temperature,
+            maxTokens,
+          );
         case 'custom':
           return await _sendCustomOpenAICompatible(
-              messages, imageBase64, temperature, maxTokens);
+            messages,
+            imageBase64,
+            temperature,
+            maxTokens,
+          );
         default:
           return await _sendOpenAI(
-              messages, imageBase64, temperature, maxTokens);
+            messages,
+            imageBase64,
+            temperature,
+            maxTokens,
+          );
       }
     } on TimeoutException {
       Get.find<AppLogService>().warning('Cloud API request timed out');
@@ -179,10 +224,10 @@ class CloudService extends GetxService {
         return '${AppConstants.deepSeekEndpoint}/chat/completions';
       case 'custom':
         final baseUrl =
-            (_hive.getSetting(AppConstants.keyCustomCloudBaseUrl) ?? '')
-                .toString()
-                .replaceAll(RegExp(r'/+$'), '');
-        return '$baseUrl/chat/completions';
+            _hive.getSetting<String>(AppConstants.keyCustomCloudBaseUrl) ?? '';
+        return OpenAICompatibleEndpoint.parse(baseUrl)
+            .chatCompletions
+            .toString();
       case 'kimi':
         return AppConstants.kimiEndpoint;
       default:
@@ -194,6 +239,12 @@ class CloudService extends GetxService {
     switch (_provider) {
       case 'nvidia':
         return 'NVIDIA NIM';
+      case 'anthropic':
+        return 'Anthropic';
+      case 'google':
+        return 'Google Gemini';
+      case 'stability':
+        return 'Stability AI';
       case 'openrouter':
         return 'OpenRouter';
       case 'deepseek':
@@ -238,7 +289,7 @@ class CloudService extends GetxService {
             {'type': 'text', 'text': msg['content']},
             {
               'type': 'image_url',
-              'image_url': {'url': 'data:image/jpeg;base64,$imageBase64'}
+              'image_url': {'url': 'data:image/jpeg;base64,$imageBase64'},
             },
           ],
         });
@@ -299,16 +350,13 @@ class CloudService extends GetxService {
                 'type': 'base64',
                 'media_type': 'image/jpeg',
                 'data': imageBase64,
-              }
+              },
             },
             {'type': 'text', 'text': msg['content']},
           ],
         });
       } else {
-        apiMessages.add({
-          'role': msg['role'],
-          'content': msg['content'],
-        });
+        apiMessages.add({'role': msg['role'], 'content': msg['content']});
       }
     }
 
@@ -357,10 +405,7 @@ class CloudService extends GetxService {
     // Add image if present
     if (imageBase64 != null) {
       parts.add({
-        'inline_data': {
-          'mime_type': 'image/jpeg',
-          'data': imageBase64,
-        }
+        'inline_data': {'mime_type': 'image/jpeg', 'data': imageBase64},
       });
     }
 
@@ -370,13 +415,10 @@ class CloudService extends GetxService {
 
     final response = await _post(
       Uri.parse(url),
-      headers: {
-        'Content-Type': 'application/json',
-        'x-goog-api-key': _apiKey,
-      },
+      headers: {'Content-Type': 'application/json', 'x-goog-api-key': _apiKey},
       body: jsonEncode({
         'contents': [
-          {'parts': parts}
+          {'parts': parts},
         ],
         'generationConfig': {
           'temperature': temperature ?? AppConstants.defaultTemperature,
@@ -452,7 +494,7 @@ class CloudService extends GetxService {
             {'type': 'text', 'text': msg['content']},
             {
               'type': 'image_url',
-              'image_url': {'url': 'data:image/jpeg;base64,$imageBase64'}
+              'image_url': {'url': 'data:image/jpeg;base64,$imageBase64'},
             },
           ],
         });
@@ -525,11 +567,8 @@ class CloudService extends GetxService {
     double? temperature,
     int? maxTokens,
   ) async {
-    final baseUrl = (_hive.getSetting(AppConstants.keyCustomCloudBaseUrl) ?? '')
-        .toString()
-        .replaceAll(RegExp(r'/+$'), '');
     return _sendOpenAICompatible(
-      endpoint: '$baseUrl/chat/completions',
+      endpoint: _openAICompatibleEndpoint,
       providerLabel:
           _hive.getSetting(AppConstants.keyCustomCloudName) ?? 'Custom API',
       messages: messages,
@@ -552,27 +591,35 @@ class CloudService extends GetxService {
 
     apiMessages.addAll(_buildOpenAICompatibleMessages(messages, imageBase64));
 
-    final response = await _post(
-      Uri.parse(endpoint),
-      headers: {
-        'Authorization': 'Bearer $_apiKey',
-        'Content-Type': 'application/json',
-        ...extraHeaders,
-      },
-      body: jsonEncode({
-        'model': _model,
-        'messages': apiMessages,
-        'temperature': temperature ?? AppConstants.defaultTemperature,
-        'max_tokens': maxTokens ?? AppConstants.defaultMaxTokens,
-      }),
-    );
-
-    if (response.statusCode != 200) {
-      return 'ERROR: $providerLabel returned ${response.statusCode} — ${response.body}';
+    final request = http.Request('POST', Uri.parse(endpoint))
+      ..followRedirects = false;
+    request.headers.addAll({
+      if (_apiKey.trim().isNotEmpty)
+        'Authorization': 'Bearer ${_apiKey.trim()}',
+      'Content-Type': 'application/json',
+      ...extraHeaders,
+    });
+    request.body = jsonEncode({
+      'model': _model,
+      'messages': apiMessages,
+      'temperature': temperature ?? AppConstants.defaultTemperature,
+      'max_tokens': maxTokens ?? AppConstants.defaultMaxTokens,
+    });
+    final client = http.Client();
+    _activeStreamClient = client;
+    try {
+      final response = await client.send(request).timeout(_responseTimeout);
+      final body = await response.stream.bytesToString().timeout(
+            _responseTimeout,
+          );
+      if (response.statusCode != 200) {
+        return 'ERROR: $providerLabel returned ${response.statusCode} — $body';
+      }
+      return _parseCompatibleReply(body, providerLabel);
+    } finally {
+      if (identical(_activeStreamClient, client)) _activeStreamClient = null;
+      client.close();
     }
-
-    final data = jsonDecode(response.body);
-    return data['choices'][0]['message']['content'] ?? '';
   }
 
   Future<String> _streamOpenAICompatible({
@@ -585,9 +632,11 @@ class CloudService extends GetxService {
     required void Function(String token) onToken,
     Map<String, String> extraHeaders = const {},
   }) async {
-    final request = http.Request('POST', Uri.parse(endpoint));
+    final request = http.Request('POST', Uri.parse(endpoint))
+      ..followRedirects = false;
     request.headers.addAll({
-      'Authorization': 'Bearer $_apiKey',
+      if (_apiKey.trim().isNotEmpty)
+        'Authorization': 'Bearer ${_apiKey.trim()}',
       'Content-Type': 'application/json',
       'Accept': 'text/event-stream',
       ...extraHeaders,
@@ -605,10 +654,24 @@ class CloudService extends GetxService {
     try {
       final response = await client.send(request).timeout(_connectTimeout);
       if (response.statusCode != 200) {
-        final body = await response.stream.bytesToString();
+        final body = await response.stream.bytesToString().timeout(
+              streamIdleTimeout,
+            );
         return 'ERROR: $providerLabel returned ${response.statusCode} — $body';
       }
 
+      // Some local OpenAI-compatible servers ignore stream:true and return
+      // the normal JSON completion. Reuse that response; never retry (bill twice).
+      if ((response.headers['content-type'] ?? '').contains(
+        'application/json',
+      )) {
+        final body = await response.stream.bytesToString().timeout(
+              _responseTimeout,
+            );
+        final reply = _parseCompatibleReply(body, providerLabel);
+        if (!reply.startsWith('ERROR:')) onToken(reply);
+        return reply;
+      }
       final buffer = StringBuffer();
       final lines = response.stream
           .timeout(streamIdleTimeout)
@@ -680,6 +743,21 @@ class CloudService extends GetxService {
     }
   }
 
+  String _parseCompatibleReply(String body, String label) {
+    final data = jsonDecode(body);
+    if (data is! Map) return 'ERROR: $label returned an invalid response.';
+    if (data['error'] != null) {
+      return 'ERROR: $label returned an error — ${data['error']}';
+    }
+    final choices = data['choices'];
+    final choice = choices is List && choices.isNotEmpty ? choices.first : null;
+    final message = choice is Map ? choice['message'] : null;
+    final content = message is Map ? message['content'] : null;
+    return content is String && content.isNotEmpty
+        ? content
+        : 'ERROR: $label returned an empty response.';
+  }
+
   List<Map<String, dynamic>> _buildOpenAICompatibleMessages(
     List<Map<String, String>> messages,
     String? imageBase64,
@@ -696,7 +774,7 @@ class CloudService extends GetxService {
             {'type': 'text', 'text': msg['content']},
             {
               'type': 'image_url',
-              'image_url': {'url': 'data:image/jpeg;base64,$imageBase64'}
+              'image_url': {'url': 'data:image/jpeg;base64,$imageBase64'},
             },
           ],
         });
@@ -710,9 +788,7 @@ class CloudService extends GetxService {
 
   // ─── Stability AI (Image Generation) ────────────
 
-  Future<String> _sendStability(
-    List<Map<String, String>> messages,
-  ) async {
+  Future<String> _sendStability(List<Map<String, String>> messages) async {
     // Extract the latest user prompt for the image generation
     final userMessages = messages.where((m) => m['role'] == 'user').toList();
     if (userMessages.isEmpty) {
@@ -723,7 +799,9 @@ class CloudService extends GetxService {
 
     // Create a multipart request since stability AI v2beta uses multipart/form-data
     var request = http.MultipartRequest(
-        'POST', Uri.parse(AppConstants.stabilityEndpoint));
+      'POST',
+      Uri.parse(AppConstants.stabilityEndpoint),
+    );
     request.headers.addAll({
       'Authorization': 'Bearer $_apiKey',
       'Accept': 'application/json',
@@ -734,8 +812,9 @@ class CloudService extends GetxService {
     request.fields['output_format'] = 'jpeg';
 
     final response = await request.send().timeout(_responseTimeout);
-    final responseBody =
-        await response.stream.bytesToString().timeout(_responseTimeout);
+    final responseBody = await response.stream.bytesToString().timeout(
+          _responseTimeout,
+        );
 
     if (response.statusCode != 200) {
       return 'ERROR: Stability AI returned ${response.statusCode} — $responseBody';

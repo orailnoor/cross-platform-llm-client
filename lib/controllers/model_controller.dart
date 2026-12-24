@@ -54,6 +54,8 @@ class ModelController extends GetxController {
   /// list but tell us whether a vision model can read images yet.
   final visionFiles = <String>{}.obs;
   final isImporting = false.obs;
+  final isLoadingTarkh = false.obs;
+  final loadingTarkhModelName = ''.obs;
   final customModels = <AiModel>[].obs;
   final fileSizes = <String, int>{}.obs;
   final modelScope = 'local'.obs;
@@ -607,6 +609,10 @@ class ModelController extends GetxController {
   /// Removes a custom model entry added from a URL in an earlier version,
   /// cancelling any download and deleting any partial or complete file.
   Future<void> removeCustomModel(AiModel model) async {
+    if (TarkhEngine.localServerUrl.value.isNotEmpty &&
+        TarkhEngine.loadedModelName.value == model.filename) {
+      await _stopTarkhEngine();
+    }
     if (_download.activeDownloads.containsKey(model.filename)) {
       _download.pauseDownload(model.filename);
     }
@@ -615,15 +621,24 @@ class ModelController extends GetxController {
     }
     await _download.deleteModel(model.filename);
     customModels.removeWhere((m) => m.filename == model.filename);
-    availableModels
-        .removeWhere((m) => m.isCustom && m.filename == model.filename);
+    availableModels.removeWhere(
+      (m) => m.isCustom && m.filename == model.filename,
+    );
     await _saveCustomModels();
     await refreshDownloaded();
   }
 
   Future<void> deleteModel(String filename) async {
-    final model =
-        availableModels.firstWhereOrNull((m) => m.filename == filename);
+    if (TarkhEngine.localServerUrl.value.isNotEmpty &&
+        TarkhEngine.loadedModelName.value == filename) {
+      await _stopTarkhEngine();
+    }
+    if (_inference.loadedModelName.value == filename) {
+      await _inference.unloadModel();
+    }
+    final model = availableModels.firstWhereOrNull(
+      (m) => m.filename == filename,
+    );
     if (model != null && model.hasVisionProjector) {
       try {
         await _download.deleteModel(model.mmprojFilename);
@@ -631,21 +646,21 @@ class ModelController extends GetxController {
     }
     await _download.deleteModel(filename);
     await refreshDownloaded();
-    // Unload if this was the active model
-    if (_inference.loadedModelName.value == filename) {
-      await _inference.unloadModel();
-    }
   }
 
   Future<void> loadModel(String filename) async {
-    if (_inference.isLoadingModel.value) {
-      showToast('Model Loading', 'Another model is already loading.',
-          tone: ToastTone.warning);
+    if (_inference.isLoadingModel.value || isLoadingTarkh.value) {
+      showToast(
+        'Model Loading',
+        'Another model is already loading.',
+        tone: ToastTone.warning,
+      );
       return;
     }
     final path = await _download.modelPath(filename);
-    final model =
-        availableModels.firstWhereOrNull((m) => m.filename == filename);
+    final model = availableModels.firstWhereOrNull(
+      (m) => m.filename == filename,
+    );
     if (_isAuxiliaryImageFile(filename)) {
       showToast(
         'Helper File',
@@ -657,7 +672,17 @@ class ModelController extends GetxController {
     final engineChoice = await _chooseEngineFor(filename, path);
     if (engineChoice == 'cancel') return;
     if (engineChoice == 'tarkh') {
-      await _loadTarkhModel(filename, path);
+      if (isLoadingTarkh.value) return;
+      isLoadingTarkh.value = true;
+      loadingTarkhModelName.value = filename;
+      try {
+        await _loadTarkhModel(filename, path);
+      } catch (error) {
+        showToast('Tarkh', '$error', tone: ToastTone.error);
+      } finally {
+        isLoadingTarkh.value = false;
+        loadingTarkhModelName.value = '';
+      }
       return;
     }
     // Ein anderes Modell braucht den RAM der Tarkh-Engine.
@@ -882,9 +907,33 @@ class ModelController extends GetxController {
   /// gesucht. Das Modell kann so auf einem Gerät liegen und von allen
   /// anderen genutzt werden.
   Future<void> _loadTarkhModel(String filename, String path) async {
-    // Es kann immer nur eine Engine das Modell halten.
-    await _inference.unloadModel();
-    await _localImage.unloadModel();
+    final localSupported =
+        TarkhLocalEngineService.supported || TarkhAppleEngineService.supported;
+    if (localSupported) {
+      final model = availableModels.firstWhereOrNull(
+        (m) => m.filename == filename,
+      );
+      if (!await File(path).exists()) {
+        showToast(
+          'Tarkh',
+          'Modelldatei nicht gefunden.',
+          tone: ToastTone.error,
+        );
+        return;
+      }
+      final bytes = await _modelFileBytes(filename, path, model);
+      if (model != null && _isIncompleteCatalogFile(model, bytes)) {
+        showToast(
+          'Tarkh',
+          'Modelldatei unvollständig. Bitte erneut herunterladen.',
+          tone: ToastTone.error,
+        );
+        return;
+      }
+      await _inference.unloadModel();
+      await _localImage.unloadModel();
+      await _stopTarkhEngine();
+    }
     final siblings = <String>[];
     try {
       for (final entity in File(path).parent.listSync()) {
@@ -893,8 +942,10 @@ class ModelController extends GetxController {
     } catch (_) {
       // Ohne Verzeichnis-Listing bleibt nur das Hauptmodell.
     }
-    final resolved =
-        TarkhModelFiles.resolve(modelPath: path, siblingPaths: siblings);
+    final resolved = TarkhModelFiles.resolve(
+      modelPath: path,
+      siblingPaths: siblings,
+    );
 
     int? port;
     String? startError;
@@ -916,79 +967,175 @@ class ModelController extends GetxController {
       startError = apple.lastError.value;
     }
 
-    final engine = TarkhEngine();
-    if (port != null) {
-      await _hive.setSetting(
-          AppConstants.keyTarkhServerUrl, 'http://127.0.0.1:$port');
-      TarkhEngine.settingsRevision.value++;
-    } else if (startError != null && startError.isNotEmpty) {
-      showToast('Tarkh', startError,
-          tone: ToastTone.error, duration: const Duration(seconds: 6));
-      return;
-    } else {
-      // Keine lokale Engine: automatisch einen Server im LAN suchen.
+    // Local servers are temporary loopback endpoints, not saved remote
+    // configurations. Never send the remote server's API key to them.
+    final engine = port == null
+        ? TarkhEngine.shared
+        : TarkhEngine(baseUrl: 'http://127.0.0.1:$port', apiKey: '');
+    if (port == null) {
+      if (startError != null && startError.isNotEmpty) {
+        showToast(
+          'Tarkh',
+          startError,
+          tone: ToastTone.error,
+          duration: const Duration(seconds: 6),
+        );
+        return;
+      }
       final url = await engine.ensureServer();
       if (url == null) {
-        showToast('Tarkh', 'Kein Tarkh-Server im Netzwerk gefunden.',
-            tone: ToastTone.error, duration: const Duration(seconds: 6));
+        showToast(
+          'Tarkh',
+          'Bitte einen eindeutigen Server in den Einstellungen auswählen.',
+          tone: ToastTone.error,
+          duration: const Duration(seconds: 6),
+        );
         return;
       }
     }
 
-    // Auf den Server warten: quanta_core lädt das Modell, bevor es lauscht.
-    var ready = false;
-    for (var attempt = 0; attempt < 180; attempt++) {
-      final availability = await engine.checkAvailability();
-      if (availability.available) {
-        ready = true;
-        break;
-      }
-      if (attempt == 3 && await _ensureTarkhApiKey(availability.reason)) {
-        continue;
-      }
-      if (port != null &&
-          TarkhLocalEngineService.supported &&
-          attempt > 1 &&
-          attempt % 3 == 0) {
-        final local = Get.find<TarkhLocalEngineService>();
-        await local.refresh();
-        if (!local.running.value) {
-          final tail = _engineOutputTail(local.lastOutput.value);
+    var activated = false;
+    try {
+      // A local process needs warm-up time; a saved remote server need not
+      // block the UI for minutes when it is simply offline or unauthorized.
+      final deadline = DateTime.now().add(
+        port != null ? const Duration(minutes: 3) : const Duration(seconds: 15),
+      );
+      var attempt = 0;
+      var askedKey = false;
+      var ready = false;
+      String? failureReason;
+      final serverUrl = engine.baseUrl;
+      do {
+        final availability = await engine.checkAvailability();
+        if (engine.baseUrl != serverUrl) {
           showToast(
             'Tarkh',
-            tail.isEmpty
-                ? 'Die Tarkh-Engine wurde beendet, bevor das Modell bereit war.'
-                : 'Tarkh-Engine beendet: $tail',
-            tone: ToastTone.error,
-            duration: const Duration(seconds: 8),
+            'Server wurde während des Ladens geändert.',
+            tone: ToastTone.warning,
           );
           return;
         }
+        if (availability.available) {
+          ready = true;
+          break;
+        }
+        failureReason = availability.reason;
+        if (port == null &&
+            (failureReason?.contains('HTTP 401') == true ||
+                failureReason?.contains('HTTP 403') == true)) {
+          if (askedKey || !await _ensureTarkhApiKey(failureReason, serverUrl)) {
+            break;
+          }
+          askedKey = true;
+          continue;
+        }
+        attempt++;
+        if (port != null &&
+            TarkhLocalEngineService.supported &&
+            attempt % 3 == 0) {
+          final local = Get.find<TarkhLocalEngineService>();
+          await local.refresh();
+          if (!local.running.value) {
+            final tail = _engineOutputTail(local.lastOutput.value);
+            failureReason =
+                tail.isEmpty ? 'Die lokale Tarkh-Engine wurde beendet.' : tail;
+            break;
+          }
+        }
+        await Future.delayed(const Duration(seconds: 1));
+      } while (DateTime.now().isBefore(deadline));
+      if (!ready) {
+        showToast(
+          'Tarkh',
+          failureReason ?? 'Server nicht rechtzeitig bereit.',
+          tone: ToastTone.error,
+          duration: const Duration(seconds: 8),
+        );
+        return;
       }
-      await Future.delayed(const Duration(seconds: 1));
-    }
-    if (!ready) {
+
+      List<String> models;
+      try {
+        models = await engine.models(
+          endpoint: serverUrl,
+          credential: engine.apiKey,
+        );
+      } catch (_) {
+        models = const [];
+      }
+      final desired = _normalizedTarkhModel(filename);
+      final matches =
+          models.where((id) => _normalizedTarkhModel(id) == desired).toList();
+      // The embedded engine has its own single-model alias. On a remote host
+      // do not pretend that a different first model is the file chosen by the user.
+      final modelId = matches.length == 1
+          ? matches.single
+          : port != null && models.length == 1
+              ? models.single
+              : null;
+      if (modelId == null) {
+        showToast(
+          'Tarkh',
+          'Der Server bietet dieses Modell nicht eindeutig an. Bitte in den Tarkh-Einstellungen ein Servermodell wählen.',
+          tone: ToastTone.warning,
+          duration: const Duration(seconds: 8),
+        );
+        return;
+      }
+      if (port != null) {
+        TarkhEngine.localServerUrl.value = serverUrl;
+        TarkhEngine.localModelId.value = modelId;
+        TarkhEngine.loadedModelName.value = filename;
+        await _settings.setInferenceMode('tarkh');
+        TarkhEngine.settingsRevision.value++;
+      } else {
+        await activateTarkhRemoteModel(
+          baseUrl: serverUrl,
+          apiKey: engine.apiKey,
+          modelId: modelId,
+        );
+      }
+      activated = true;
       showToast(
-          'Tarkh', 'Der Tarkh-Server ist nicht rechtzeitig bereit geworden.',
-          tone: ToastTone.error, duration: const Duration(seconds: 6));
-      return;
+        'Model Loaded',
+        '$modelId läuft über Tarkh · $serverUrl',
+        tone: ToastTone.success,
+      );
+    } finally {
+      if (port != null && !activated) {
+        await _stopTarkhNativeServices();
+        TarkhEngine.localServerUrl.value = '';
+        TarkhEngine.localModelId.value = '';
+        TarkhEngine.loadedModelName.value = '';
+      }
     }
-    var modelId =
-        filename.replaceAll(RegExp(r'\.tarkh$', caseSensitive: false), '');
-    try {
-      final models = await engine.models();
-      if (models.isNotEmpty) modelId = models.first;
-    } catch (_) {
-      // Server noch nicht bereit oder kein /v1/models – Dateiname genügt.
-    }
-    await _hive.setSetting(AppConstants.keyTarkhModelId, modelId);
+  }
+
+  String _normalizedTarkhModel(String id) => id
+      .split(RegExp(r'[/\\]'))
+      .last
+      .replaceFirst(RegExp(r'\.(?:tarkh|gguf)$', caseSensitive: false), '')
+      .trim()
+      .toLowerCase();
+
+  /// Activate an explicitly chosen remote model without replacing the local
+  /// on-device llama/image engines or leaking a prior Tarkh server key.
+  Future<void> activateTarkhRemoteModel({
+    required String modelId,
+    required String baseUrl,
+    required String apiKey,
+  }) async {
+    final url = TarkhEngine.normalizeBaseUrl(baseUrl);
+    final id = modelId.trim();
+    if (id.isEmpty) throw ArgumentError('Tarkh model ID is required.');
+    await _stopTarkhEngine();
+    await _hive.setSetting(AppConstants.keyTarkhServerKey, apiKey.trim());
+    await _hive.setSetting(AppConstants.keyTarkhModelId, id);
+    await _hive.setSetting(AppConstants.keyTarkhServerUrl, url);
+    TarkhEngine.loadedModelName.value = id;
     await _settings.setInferenceMode('tarkh');
-    TarkhEngine.loadedModelName.value = filename;
-    showToast(
-      'Model Loaded',
-      '$filename läuft über Tarkh · ${engine.baseUrl}',
-      tone: ToastTone.success,
-    );
+    TarkhEngine.settingsRevision.value++;
   }
 
   String _engineOutputTail(String output) {
@@ -1003,15 +1150,18 @@ class ModelController extends GetxController {
   }
 
   /// Fragt den API-Key nur nach, wenn der Server ihn wirklich verlangt.
-  Future<bool> _ensureTarkhApiKey(String? reason) async {
-    if (reason == null || !reason.contains('401')) return false;
+  Future<bool> _ensureTarkhApiKey(String? reason, String serverUrl) async {
+    if (reason == null ||
+        (!reason.contains('HTTP 401') && !reason.contains('HTTP 403'))) {
+      return false;
+    }
     final context = Get.context;
     if (context == null) return false;
     final controller = TextEditingController();
     final key = await showDialog<String>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('Tarkh API-Key'),
+        title: Text('Tarkh API-Key · $serverUrl'),
         content: TextField(
           controller: controller,
           obscureText: true,
@@ -1020,16 +1170,19 @@ class ModelController extends GetxController {
         ),
         actions: [
           TextButton(
-              onPressed: () => Navigator.of(ctx).pop(),
-              child: const Text('Abbrechen')),
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('Abbrechen'),
+          ),
           FilledButton(
-              onPressed: () => Navigator.of(ctx).pop(controller.text.trim()),
-              child: const Text('Speichern')),
+            onPressed: () => Navigator.of(ctx).pop(controller.text.trim()),
+            child: const Text('Speichern'),
+          ),
         ],
       ),
     );
     controller.dispose();
-    if (key == null || key.isEmpty) return false;
+    if (key == null || key.isEmpty || TarkhEngine.shared.baseUrl != serverUrl)
+      return false;
     await _hive.setSetting(AppConstants.keyTarkhServerKey, key);
     TarkhEngine.settingsRevision.value++;
     return true;
@@ -1389,8 +1542,17 @@ class ModelController extends GetxController {
   }
 
   Future<void> _stopTarkhEngine() async {
-    if (TarkhEngine.loadedModelName.value.isEmpty) return;
+    TarkhEngine.shared.cancel();
+    if (TarkhEngine.localServerUrl.value.isNotEmpty) {
+      await _stopTarkhNativeServices();
+    }
+    TarkhEngine.localServerUrl.value = '';
+    TarkhEngine.localModelId.value = '';
     TarkhEngine.loadedModelName.value = '';
+    TarkhEngine.settingsRevision.value++;
+  }
+
+  Future<void> _stopTarkhNativeServices() async {
     if (Get.isRegistered<TarkhLocalEngineService>()) {
       await Get.find<TarkhLocalEngineService>().stop();
     }

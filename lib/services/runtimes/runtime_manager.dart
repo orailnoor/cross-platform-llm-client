@@ -53,6 +53,7 @@ class RuntimeManager {
       <String, RuntimeAvailability>{};
   final Map<String, DateTime> _lastAvailabilityAt = <String, DateTime>{};
   static const Duration _availabilityTtl = Duration(minutes: 3);
+  int _tarkhRevision = -1;
   static const String _defaultBenchmarkPrompt =
       'Liste die fünf wichtigsten KI-Technologien 2026 auf.';
   static const int _maxSpeedTests = 10;
@@ -74,7 +75,7 @@ class RuntimeManager {
     LlamaCppEngine.new,
     SdCppEngine.new,
     SystemAiEngine.new,
-    TarkhEngine.new,
+    () => TarkhEngine.shared,
   ];
 
   void _registerDefaults() {
@@ -142,7 +143,16 @@ class RuntimeManager {
   }
 
   Future<RuntimeAvailability> _availability(
-      RuntimeEngine engine, DateTime now, bool refresh) async {
+    RuntimeEngine engine,
+    DateTime now,
+    bool refresh,
+  ) async {
+    if (engine.id == 'tarkh' &&
+        _tarkhRevision != TarkhEngine.settingsRevision.value) {
+      _availabilityCache.remove(engine.id);
+      _lastAvailabilityAt.remove(engine.id);
+      _tarkhRevision = TarkhEngine.settingsRevision.value;
+    }
     final cached = _availabilityCache[engine.id];
     final last = _lastAvailabilityAt[engine.id];
     if (!refresh &&
@@ -151,15 +161,20 @@ class RuntimeManager {
         last.isAfter(now.subtract(_availabilityTtl))) {
       return cached;
     }
+    final revisionBeforeCheck = TarkhEngine.settingsRevision.value;
     RuntimeAvailability availability;
     try {
       availability = await engine.checkAvailability();
     } catch (e) {
-      availability =
-          RuntimeAvailability.unavailable('Check fehlgeschlagen: $e');
+      availability = RuntimeAvailability.unavailable(
+        'Check fehlgeschlagen: $e',
+      );
     }
-    _availabilityCache[engine.id] = availability;
-    _lastAvailabilityAt[engine.id] = now;
+    if (engine.id != 'tarkh' ||
+        revisionBeforeCheck == TarkhEngine.settingsRevision.value) {
+      _availabilityCache[engine.id] = availability;
+      _lastAvailabilityAt[engine.id] = now;
+    }
     return availability;
   }
 

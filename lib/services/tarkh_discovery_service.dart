@@ -16,7 +16,7 @@ class TarkhPeer {
     this.loaded = false,
   });
 
-  String get url => 'http://$host:$port';
+  String get url => Uri(scheme: 'http', host: host, port: port).toString();
 
   @override
   String toString() => url;
@@ -37,6 +37,7 @@ class TarkhDiscoveryService {
     int concurrency = 32,
     Iterable<String>? hosts,
   }) async {
+    if (concurrency < 1) throw ArgumentError.value(concurrency, 'concurrency');
     final targets = <String>{...?hosts};
     if (hosts == null) {
       targets.add('127.0.0.1');
@@ -73,9 +74,7 @@ class TarkhDiscoveryService {
     }
 
     try {
-      await Future.wait([
-        for (var i = 0; i < concurrency; i++) worker(),
-      ]);
+      await Future.wait([for (var i = 0; i < concurrency; i++) worker()]);
     } finally {
       client.close(force: true);
     }
@@ -84,23 +83,27 @@ class TarkhDiscoveryService {
   }
 
   Future<TarkhPeer?> _probe(
-      HttpClient client, String host, int port, Duration timeout) async {
+    HttpClient client,
+    String host,
+    int port,
+    Duration timeout,
+  ) async {
     try {
       final request = await client
-          .getUrl(Uri.parse('http://$host:$port/health'))
+          .getUrl(Uri(scheme: 'http', host: host, port: port, path: '/health'))
           .timeout(timeout);
+      request.followRedirects = false;
       final response = await request.close().timeout(timeout);
       if (response.statusCode != 200) {
-        await response.drain<void>();
+        await response.drain<void>().timeout(timeout);
         return null;
       }
       final body = await utf8.decoder.bind(response).join().timeout(timeout);
       final decoded = jsonDecode(body);
       if (decoded is! Map) return null;
       // quanta_core /health: status, model, loaded, cluster, recoveries …
-      if (!decoded.containsKey('status') &&
-          !decoded.containsKey('model') &&
-          !decoded.containsKey('loaded')) {
+      // A generic health check (e.g. {"status":"ok"}) is not a Tarkh host.
+      if (decoded['loaded'] is! bool || decoded['model'] is! String) {
         return null;
       }
       return TarkhPeer(

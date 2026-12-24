@@ -639,6 +639,8 @@ class ChatController extends GetxController {
     // double tap can't pass the guard above twice and send duplicates.
     // Done after createNewChat(), which stops any in-flight generation.
     isLoading.value = true;
+    final generationId = ++_generationSerial;
+    final sessionId = currentSessionId.value;
 
     // Encode image to base64 if it's not already pre-encoded, so the message
     // saved in history contains the image bytes and is 100% stable.
@@ -647,6 +649,11 @@ class ChatController extends GetxController {
       try {
         imgBase64 = base64Encode(await File(imagePath).readAsBytes());
       } catch (_) {}
+    }
+
+    if (generationId != _generationSerial ||
+        currentSessionId.value != sessionId) {
+      return;
     }
 
     // Add user message
@@ -679,8 +686,9 @@ class ChatController extends GetxController {
       final title = visibleText.length > 40
           ? '${visibleText.substring(0, 40)}...'
           : visibleText;
-      final session =
-          sessions.firstWhere((s) => s.id == currentSessionId.value);
+      final session = sessions.firstWhere(
+        (s) => s.id == currentSessionId.value,
+      );
       final updated = session.copyWith(title: title, lastMessage: visibleText);
       _hive.saveSession(updated.id, updated.toMap());
       final idx = sessions.indexWhere((s) => s.id == updated.id);
@@ -688,7 +696,6 @@ class ChatController extends GetxController {
     }
 
     // Start generating
-    final generationId = ++_generationSerial;
     isLoading.value = true;
     isStreaming.value = true;
     streamingAttachmentType.value =
@@ -726,12 +733,14 @@ class ChatController extends GetxController {
       // Build conversation history
       final history = messages
           .where((m) => m.role == 'user' || m.role == 'assistant')
-          .map((m) => {
-                'role': m.role,
-                'content': m.role == 'assistant'
-                    ? splitThoughtTags(m.content).answer
-                    : m.content,
-              })
+          .map(
+            (m) => {
+              'role': m.role,
+              'content': m.role == 'assistant'
+                  ? splitThoughtTags(m.content).answer
+                  : m.content,
+            },
+          )
           .toList();
 
       if (inferenceMode == 'local') {
@@ -740,8 +749,10 @@ class ChatController extends GetxController {
         if (localImage.isModelLoaded.value) {
           // Local image generation
           final settings = Get.find<SettingsController>();
-          final steps = _hive.getSetting<int>(AppConstants.keyImageSteps,
-                  defaultValue: AppConstants.defaultImageSteps) ??
+          final steps = _hive.getSetting<int>(
+                AppConstants.keyImageSteps,
+                defaultValue: AppConstants.defaultImageSteps,
+              ) ??
               AppConstants.defaultImageSteps;
           final sizeSetting = settings.imageGenSize.value;
           final sizeLabel =
@@ -765,10 +776,8 @@ class ChatController extends GetxController {
                   ? '⏳ $reason'
                   : '❌ Local image generation failed.';
             },
-            generate: (onProgress) => localImage.generateImage(
-              prompt: text,
-              onProgress: onProgress,
-            ),
+            generate: (onProgress) =>
+                localImage.generateImage(prompt: text, onProgress: onProgress),
           );
         } else {
           final inference = Get.find<InferenceService>();
@@ -821,13 +830,18 @@ class ChatController extends GetxController {
           }
         }
       } else if (inferenceMode == 'tarkh') {
+        if (imagePath != null || imgBase64 != null || fileType == 'audio') {
+          throw StateError(
+            'Tarkh does not support image or audio attachments in this app.',
+          );
+        }
         // Tarkh-Modell: läuft auf diesem Gerät oder auf einem Tarkh-Server
         // im LAN – in beiden Fällen über dieselbe OpenAI-kompatible API.
-        final tarkh = TarkhEngine();
+        final tarkh = TarkhEngine.shared;
         rawResponse = await tarkh.chat(
           prompt: effectiveText,
           systemPrompt: _effectiveSystemPrompt,
-          history: history,
+          history: history.take(history.length - 1).toList(),
           maxTokens: Get.find<SettingsController>().maxTokens.value,
           temperature: Get.find<SettingsController>().temperature.value,
           onToken: (token) {
@@ -889,7 +903,7 @@ class ChatController extends GetxController {
         rawResponse = await systemAi.generate(
           prompt: effectiveText,
           systemPrompt: _effectiveSystemPrompt,
-          conversationHistory: history,
+          conversationHistory: history.take(history.length - 1).toList(),
           maxTokens: Get.find<SettingsController>().maxTokens.value,
           temperature: Get.find<SettingsController>().temperature.value,
           onToken: (token) {
@@ -931,7 +945,8 @@ class ChatController extends GetxController {
           final agents = await mesh.list();
           if (agents.isEmpty) {
             throw StateError(
-                'Agent Mesh: No agents found. Add a host in Settings > Agent Mesh.');
+              'Agent Mesh: No agents found. Add a host in Settings > Agent Mesh.',
+            );
           }
           agentName = agents.first.name.isNotEmpty
               ? agents.first.name
@@ -949,6 +964,8 @@ class ChatController extends GetxController {
         rawResponse = await cloud.sendMessage(
           messages: apiMessages,
           imageBase64: imgBase64, // already encoded before clearImage()
+          temperature: Get.find<SettingsController>().temperature.value,
+          maxTokens: Get.find<SettingsController>().maxTokens.value,
           onToken: (token) {
             if (generationId != _generationSerial) return;
             streamingResponse.value += token;
@@ -1005,8 +1022,9 @@ class ChatController extends GetxController {
       imageGenStartTime.value = null;
 
       // Update session
-      final session =
-          sessions.firstWhereOrNull((s) => s.id == currentSessionId.value);
+      final session = sessions.firstWhereOrNull(
+        (s) => s.id == currentSessionId.value,
+      );
       if (session != null) {
         final updated = session.copyWith(lastMessage: aiMsg.content);
         _hive.saveSession(updated.id, updated.toMap());
@@ -1173,6 +1191,7 @@ class ChatController extends GetxController {
     unawaited(Get.find<InferenceService>().stopGeneration());
     Get.find<LocalImageService>().cancelGeneration();
     Get.find<CloudService>().cancel();
+    TarkhEngine.shared.cancel();
     unawaited(Get.find<SystemAiService>().cancel());
     unawaited(Get.find<SystemAiNotificationService>().cancel());
   }
