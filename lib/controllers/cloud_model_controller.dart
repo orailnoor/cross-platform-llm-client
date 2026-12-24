@@ -126,6 +126,7 @@ class CloudModelController extends GetxController {
   final isDiscoveringCustomModels = false.obs;
   int _customDiscoverySerial = 0;
   bool _syncingCustomForm = false;
+  Uri? _customDraftEndpoint;
 
   final customNameController = TextEditingController();
   final customBaseUrlController = TextEditingController();
@@ -422,23 +423,24 @@ class CloudModelController extends GetxController {
     }
   }
 
+  Uri? _normalizedCustomDraftEndpoint() {
+    try {
+      return OpenAICompatibleEndpoint.parse(customBaseUrlController.text).base;
+    } on FormatException {
+      return null;
+    }
+  }
+
   void _customUrlChanged() {
     if (_syncingCustomForm) return;
+    final next = _normalizedCustomDraftEndpoint();
+    if (next == _customDraftEndpoint) return; // cosmetic URL edit only
+    _customDraftEndpoint = next;
     _invalidateCustomDiscovery();
-    // Editing a saved origin must not silently send its key to a new host.
-    final previous = Uri.tryParse(_settings.customCloudBaseUrl.value);
-    final next = Uri.tryParse(customBaseUrlController.text.trim());
-    if (previous != null &&
-        next != null &&
-        previous.host.isNotEmpty &&
-        next.host.isNotEmpty &&
-        (previous.scheme != next.scheme ||
-            previous.host != next.host ||
-            previous.port != next.port) &&
-        customApiKeyController.text == _settings.customCloudKey.value) {
-      customApiKeyController.clear();
-      customModelController.clear();
-    }
+    // Credentials belong to the exact previous draft API base, including
+    // its path. Clear even an unsaved freshly entered token on any change.
+    customApiKeyController.clear();
+    customModelController.clear();
   }
 
   void _invalidateCustomDiscovery() {
@@ -596,6 +598,7 @@ class CloudModelController extends GetxController {
     try {
       customNameController.text = _settings.customCloudName.value;
       customBaseUrlController.text = _settings.customCloudBaseUrl.value;
+      _customDraftEndpoint = _normalizedCustomDraftEndpoint();
       customApiKeyController.text = _settings.customCloudKey.value;
       customModelController.text = _settings.customCloudModel.value;
     } finally {

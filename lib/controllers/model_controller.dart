@@ -55,6 +55,7 @@ class ModelController extends GetxController {
   final visionFiles = <String>{}.obs;
   final isImporting = false.obs;
   final isLoadingTarkh = false.obs;
+  int _tarkhActivationSerial = 0;
   final loadingTarkhModelName = ''.obs;
   final customModels = <AiModel>[].obs;
   final fileSizes = <String, int>{}.obs;
@@ -1005,10 +1006,21 @@ class ModelController extends GetxController {
       var askedKey = false;
       var ready = false;
       String? failureReason;
-      final serverUrl = engine.baseUrl;
+      final initialConnection = engine.connectionSnapshot;
+      final serverUrl = initialConnection.baseUrl;
+      var credential = initialConnection.apiKey;
+      bool isCurrentConnection() => engine.connectionSnapshot == initialConnection;
       do {
-        final availability = await engine.checkAvailability();
-        if (engine.baseUrl != serverUrl) {
+        if (!isCurrentConnection()) {
+          showToast('Tarkh', 'Server wurde während des Ladens geändert.',
+              tone: ToastTone.warning);
+          return;
+        }
+        // Never obtain a credential from a mutable settings getter after an
+        // asynchronous operation. The probe always owns a fixed URL/key pair.
+        final probe = TarkhEngine(baseUrl: serverUrl, apiKey: credential);
+        final availability = await probe.checkAvailability();
+        if (!isCurrentConnection()) {
           showToast(
             'Tarkh',
             'Server wurde während des Ladens geändert.',
@@ -1024,9 +1036,11 @@ class ModelController extends GetxController {
         if (port == null &&
             (failureReason?.contains('HTTP 401') == true ||
                 failureReason?.contains('HTTP 403') == true)) {
-          if (askedKey || !await _ensureTarkhApiKey(failureReason, serverUrl)) {
-            break;
-          }
+          if (askedKey) break;
+          final enteredKey = await _promptTarkhApiKey(serverUrl);
+          if (!isCurrentConnection()) return;
+          if (enteredKey == null || enteredKey.isEmpty) break;
+          credential = enteredKey;
           askedKey = true;
           continue;
         }
@@ -1057,12 +1071,14 @@ class ModelController extends GetxController {
 
       List<String> models;
       try {
-        models = await engine.models(
-          endpoint: serverUrl,
-          credential: engine.apiKey,
-        );
+        models = await TarkhEngine(baseUrl: serverUrl, apiKey: credential).models();
       } catch (_) {
         models = const [];
+      }
+      if (!isCurrentConnection()) {
+        showToast('Tarkh', 'Server wurde während des Ladens geändert.',
+            tone: ToastTone.warning);
+        return;
       }
       final desired = _normalizedTarkhModel(filename);
       final matches =
@@ -1092,8 +1108,9 @@ class ModelController extends GetxController {
       } else {
         await activateTarkhRemoteModel(
           baseUrl: serverUrl,
-          apiKey: engine.apiKey,
+          apiKey: credential,
           modelId: modelId,
+          expectedConnection: initialConnection,
         );
       }
       activated = true;
@@ -1125,14 +1142,36 @@ class ModelController extends GetxController {
     required String modelId,
     required String baseUrl,
     required String apiKey,
+    TarkhConnectionSnapshot? expectedConnection,
   }) async {
     final url = TarkhEngine.normalizeBaseUrl(baseUrl);
     final id = modelId.trim();
+    final key = apiKey.trim();
     if (id.isEmpty) throw ArgumentError('Tarkh model ID is required.');
+    if (expectedConnection != null &&
+        TarkhEngine.shared.connectionSnapshot != expectedConnection) {
+      throw StateError('Tarkh server settings changed while loading.');
+    }
+    final activation = ++_tarkhActivationSerial;
+    final prior = TarkhEngine.savedRemoteConnection(_hive);
     await _stopTarkhEngine();
-    await _hive.setSetting(AppConstants.keyTarkhServerKey, apiKey.trim());
-    await _hive.setSetting(AppConstants.keyTarkhModelId, id);
-    await _hive.setSetting(AppConstants.keyTarkhServerUrl, url);
+    if (activation != _tarkhActivationSerial ||
+        TarkhEngine.savedRemoteConnection(_hive) != prior) {
+      throw StateError('Tarkh server settings changed while loading.');
+    }
+
+    // One Hive write publishes the matching endpoint, credential and model
+    // together; readers must never see a previous URL with the next key.
+    await _hive.settingsBox.putAll({
+      AppConstants.keyTarkhServerUrl: url,
+      AppConstants.keyTarkhServerKey: key,
+      AppConstants.keyTarkhModelId: id,
+    });
+    if (activation != _tarkhActivationSerial ||
+        TarkhEngine.savedRemoteConnection(_hive) !=
+            (baseUrl: url, apiKey: key, modelId: id)) {
+      throw StateError('Tarkh server settings changed while loading.');
+    }
     TarkhEngine.loadedModelName.value = id;
     await _settings.setInferenceMode('tarkh');
     TarkhEngine.settingsRevision.value++;
@@ -1149,14 +1188,11 @@ class ModelController extends GetxController {
     return text.length <= 400 ? text : text.substring(text.length - 400);
   }
 
-  /// Fragt den API-Key nur nach, wenn der Server ihn wirklich verlangt.
-  Future<bool> _ensureTarkhApiKey(String? reason, String serverUrl) async {
-    if (reason == null ||
-        (!reason.contains('HTTP 401') && !reason.contains('HTTP 403'))) {
-      return false;
-    }
+  /// Ask for a key for this exact server; persist it only after the guarded
+  /// model activation succeeds, never while a remote request is in flight.
+  Future<String?> _promptTarkhApiKey(String serverUrl) async {
     final context = Get.context;
-    if (context == null) return false;
+    if (context == null) return null;
     final controller = TextEditingController();
     final key = await showDialog<String>(
       context: context,
@@ -1181,11 +1217,7 @@ class ModelController extends GetxController {
       ),
     );
     controller.dispose();
-    if (key == null || key.isEmpty || TarkhEngine.shared.baseUrl != serverUrl)
-      return false;
-    await _hive.setSetting(AppConstants.keyTarkhServerKey, key);
-    TarkhEngine.settingsRevision.value++;
-    return true;
+    return key?.trim();
   }
 
   Future<int> _modelFileBytes(

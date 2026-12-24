@@ -9,6 +9,12 @@ import '../../openai_compatible_endpoint.dart';
 import '../../tarkh_discovery_service.dart';
 import '../runtime_engine.dart';
 
+typedef TarkhConnectionSnapshot = ({
+  String baseUrl,
+  String apiKey,
+  String? modelId,
+});
+
 /// Runtime-Engine für einen Tarkh-Server (`quanta_core --server`).
 ///
 /// Tarkh selbst läuft auf dem Gerät, das das Modell besitzt (Linux, Android,
@@ -99,6 +105,19 @@ class TarkhEngine extends RuntimeEngine {
         ? localModelId.value
         : _hive?.getSetting<String>(AppConstants.keyTarkhModelId) ?? '';
     return id.trim().isEmpty ? null : id.trim();
+  }
+
+  TarkhConnectionSnapshot get connectionSnapshot =>
+      (baseUrl: baseUrl, apiKey: apiKey, modelId: _selectedModelId);
+
+  /// Raw persisted tuple, independent of any temporarily loaded local model.
+  static TarkhConnectionSnapshot savedRemoteConnection(HiveService hive) {
+    final id = hive.getSetting<String>(AppConstants.keyTarkhModelId)?.trim();
+    return (
+      baseUrl: hive.getSetting<String>(AppConstants.keyTarkhServerUrl)?.trim() ?? '',
+      apiKey: hive.getSetting<String>(AppConstants.keyTarkhServerKey)?.trim() ?? '',
+      modelId: id == null || id.isEmpty ? null : id,
+    );
   }
 
   @override
@@ -201,13 +220,17 @@ class TarkhEngine extends RuntimeEngine {
     if (baseUrl.isNotEmpty) return baseUrl;
     final hive = _hive;
     if (_baseUrlOverride != null || hive == null) return null;
+    final prior = savedRemoteConnection(hive);
     final peers = await TarkhDiscoveryService().scan();
     if (baseUrl.isNotEmpty) return baseUrl;
-    if (peers.length != 1) return null; // ambiguous: let the user choose.
+    if (savedRemoteConnection(hive) != prior || peers.length != 1) return null;
     final url = peers.single.url;
-    await hive.setSetting(AppConstants.keyTarkhServerKey, '');
-    await hive.setSetting(AppConstants.keyTarkhModelId, '');
-    await hive.setSetting(AppConstants.keyTarkhServerUrl, url);
+    await hive.settingsBox.putAll({
+      AppConstants.keyTarkhServerKey: '',
+      AppConstants.keyTarkhModelId: '',
+      AppConstants.keyTarkhServerUrl: url,
+    });
+    if (baseUrl != url) return null;
     settingsRevision.value++;
     return url;
   }

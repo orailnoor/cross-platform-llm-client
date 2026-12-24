@@ -592,15 +592,7 @@ class SettingsController extends GetxController {
     customCloudKeyController.text = customCloudKey.value;
     customCloudModelController.text = customCloudModel.value;
 
-    await _hive.setSetting(
-        AppConstants.keyCustomCloudName, customCloudName.value);
-    await _hive.setSetting(
-        AppConstants.keyCustomCloudBaseUrl, customCloudBaseUrl.value);
-    await _hive.setSetting(
-        AppConstants.keyCustomCloudKey, customCloudKey.value);
-    await _hive.setSetting(
-        AppConstants.keyCustomCloudModel, customCloudModel.value);
-    await _saveCustomCloudProfiles();
+    await _persistCustomCloudSelection();
   }
 
   Future<void> clearCustomCloudConfig() async {
@@ -623,13 +615,8 @@ class SettingsController extends GetxController {
     customCloudKeyController.clear();
     customCloudModelController.clear();
 
-    await _hive.setSetting(
-        AppConstants.keyCustomCloudName, customCloudName.value);
-    await _hive.setSetting(AppConstants.keyCustomCloudBaseUrl, '');
-    await _hive.setSetting(AppConstants.keyCustomCloudKey, '');
-    await _hive.setSetting(AppConstants.keyCustomCloudModel, '');
     customCloudProfileIndex.value = -1;
-    await _saveCustomCloudProfiles();
+    await _persistCustomCloudSelection();
   }
 
   void beginNewCustomCloudProfile() {
@@ -656,15 +643,7 @@ class SettingsController extends GetxController {
     customCloudBaseUrlController.text = customCloudBaseUrl.value;
     customCloudKeyController.text = customCloudKey.value;
     customCloudModelController.text = customCloudModel.value;
-    await _hive.setSetting(
-        AppConstants.keyCustomCloudName, customCloudName.value);
-    await _hive.setSetting(
-        AppConstants.keyCustomCloudBaseUrl, customCloudBaseUrl.value);
-    await _hive.setSetting(
-        AppConstants.keyCustomCloudKey, customCloudKey.value);
-    await _hive.setSetting(
-        AppConstants.keyCustomCloudModel, customCloudModel.value);
-    await _hive.setSetting(AppConstants.keyCustomCloudProfileIndex, index);
+    await _persistCustomCloudSelection();
   }
 
   void _loadCustomCloudProfiles() {
@@ -696,11 +675,18 @@ class SettingsController extends GetxController {
     customCloudModel.value = profile['model'] ?? '';
   }
 
-  Future<void> _saveCustomCloudProfiles() async {
-    await _hive.setSetting(
-        AppConstants.keyCustomCloudProfiles, customCloudProfiles.toList());
-    await _hive.setSetting(
-        AppConstants.keyCustomCloudProfileIndex, customCloudProfileIndex.value);
+  Future<void> _persistCustomCloudSelection() async {
+    // Update the complete provider in one transaction. A running chat may
+    // read settings between awaits, so never persist URL and key separately.
+    await _hive.settingsBox.putAll({
+      AppConstants.keyCustomCloudName: customCloudName.value,
+      AppConstants.keyCustomCloudBaseUrl: customCloudBaseUrl.value,
+      AppConstants.keyCustomCloudKey: customCloudKey.value,
+      AppConstants.keyCustomCloudModel: customCloudModel.value,
+      AppConstants.keyCustomCloudProfiles:
+          customCloudProfiles.map((profile) => Map<String, String>.of(profile)).toList(),
+      AppConstants.keyCustomCloudProfileIndex: customCloudProfileIndex.value,
+    });
   }
 
   /// One stop sequence per line. Escapes like `\n` are allowed so a stop
